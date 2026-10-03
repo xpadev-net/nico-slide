@@ -9,7 +9,7 @@ export function formatComment(
 ): FormattedCommentInput {
   return {
     id,
-    vpos: Math.floor(timeMs / 10),
+    vpos: Math.floor(timeMs / 10) + 180,
     content: comment.text,
     date: 0,
     owner: false,

@@ -13,7 +13,7 @@ describe("comment adapter", () => {
       2,
       12345,
     );
-    expect(c.vpos).toBe(1234);
+    expect(c.vpos).toBe(1414);
     expect(c.content).toBe("<script>🎉</script>");
     expect(c.mail).toEqual(["cyan", "big", "ue"]);
     expect(c.owner).toBe(false);
