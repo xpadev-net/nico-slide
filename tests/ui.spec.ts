@@ -78,7 +78,8 @@ test("renderer survives one simulated hour with bounded retained comments", asyn
   await page.goto("/?overlay");
   const result = await page.evaluate(async () => {
     const { LiveRenderer } = await import("/src/renderer.ts");
-    let time = performance.now();
+    // Integer milliseconds avoid floating-point cancellation at the 10s boundary.
+    let time = 0;
     Object.defineProperty(performance, "now", {
       configurable: true,
       value: () => time,
@@ -131,7 +132,27 @@ test("QR corner, full-screen invitation and QR off switch", async ({
   page,
 }) => {
   await page.goto("/tests/harness.html?overlay");
-  await expect(page.locator(".corner-qr.bottom-right img")).toBeVisible();
+  for (const corner of [
+    "bottom-right",
+    "bottom-left",
+    "top-right",
+    "top-left",
+  ]) {
+    await page.evaluate(
+      (qr_corner) => (window as any).updateFixture({ qr_corner }),
+      corner,
+    );
+    const qr = page.locator(`.corner-qr.${corner}`);
+    await expect(qr.locator("img")).toBeVisible();
+    const box = (await qr.boundingBox())!;
+    const viewport = page.viewportSize()!;
+    expect(
+      corner.endsWith("left") ? box.x : viewport.width - box.x - box.width,
+    ).toBeCloseTo(24);
+    expect(
+      corner.startsWith("top") ? box.y : viewport.height - box.y - box.height,
+    ).toBeCloseTo(24);
+  }
   await page.evaluate(() =>
     (window as any).updateFixture({ display_mode: "join" }),
   );
