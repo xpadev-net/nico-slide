@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
 };
-use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize};
+use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
@@ -116,6 +116,29 @@ fn monitors(app: tauri::AppHandle) -> Result<Vec<MonitorInfo>, String> {
         })
         .collect())
 }
+#[derive(Debug, PartialEq)]
+struct LogicalPlacement {
+    current_position: Option<LogicalPosition<f64>>,
+    current_size: Option<LogicalSize<f64>>,
+    target_position: LogicalPosition<f64>,
+    target_size: LogicalSize<f64>,
+}
+fn logical_placement(
+    current_position: Option<PhysicalPosition<i32>>,
+    current_size: Option<PhysicalSize<u32>>,
+    current_scale_factor: f64,
+    target_position: PhysicalPosition<i32>,
+    target_size: PhysicalSize<u32>,
+    target_scale_factor: f64,
+) -> LogicalPlacement {
+    LogicalPlacement {
+        current_position: current_position
+            .map(|position| position.to_logical(current_scale_factor)),
+        current_size: current_size.map(|size| size.to_logical(current_scale_factor)),
+        target_position: target_position.to_logical(target_scale_factor),
+        target_size: target_size.to_logical(target_scale_factor),
+    }
+}
 fn place_overlay(app: &tauri::AppHandle) -> Result<(), String> {
     let id = app
         .state::<Runtime>()
@@ -134,15 +157,164 @@ fn place_overlay(app: &tauri::AppHandle) -> Result<(), String> {
     let w = app
         .get_webview_window("overlay")
         .ok_or("表示ウィンドウがありません。")?;
-    if w.outer_position().ok().as_ref() != Some(m.position()) {
-        w.set_position(PhysicalPosition::new(m.position().x, m.position().y))
+    let current_scale_factor = w.scale_factor().map_err(|e| e.to_string())?;
+    let geometry = logical_placement(
+        w.outer_position().ok(),
+        w.inner_size().ok(),
+        current_scale_factor,
+        *m.position(),
+        *m.size(),
+        m.scale_factor(),
+    );
+    if geometry.current_position != Some(geometry.target_position) {
+        w.set_position(geometry.target_position)
             .map_err(|e| e.to_string())?;
     }
-    if w.inner_size().ok().as_ref() != Some(m.size()) {
-        w.set_size(PhysicalSize::new(m.size().width, m.size().height))
+    if geometry.current_size != Some(geometry.target_size) {
+        w.set_size(geometry.target_size)
             .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_from_retina_to_standard_display() {
+        let geometry = logical_placement(
+            Some(PhysicalPosition::new(200, 100)),
+            Some(PhysicalSize::new(3024, 1964)),
+            2.0,
+            PhysicalPosition::new(3024, 0),
+            PhysicalSize::new(1920, 1080),
+            1.0,
+        );
+
+        assert_eq!(
+            geometry.current_position,
+            Some(LogicalPosition::new(100.0, 50.0))
+        );
+        assert_eq!(geometry.current_size, Some(LogicalSize::new(1512.0, 982.0)));
+        assert_eq!(geometry.target_position, LogicalPosition::new(3024.0, 0.0));
+        assert_eq!(geometry.target_size, LogicalSize::new(1920.0, 1080.0));
+
+        let competing_current_scale = logical_placement(
+            Some(PhysicalPosition::new(200, 100)),
+            Some(PhysicalSize::new(3024, 1964)),
+            1.0,
+            PhysicalPosition::new(3024, 0),
+            PhysicalSize::new(1920, 1080),
+            1.0,
+        );
+        assert_eq!(
+            geometry.target_position,
+            competing_current_scale.target_position
+        );
+        assert_eq!(geometry.target_size, competing_current_scale.target_size);
+        assert_ne!(
+            geometry.current_position,
+            competing_current_scale.current_position
+        );
+        assert_ne!(geometry.current_size, competing_current_scale.current_size);
+    }
+
+    #[test]
+    fn geometry_from_standard_to_retina_display() {
+        let geometry = logical_placement(
+            Some(PhysicalPosition::new(100, 50)),
+            Some(PhysicalSize::new(1920, 1080)),
+            1.0,
+            PhysicalPosition::new(1920, 0),
+            PhysicalSize::new(3024, 1964),
+            2.0,
+        );
+
+        assert_eq!(
+            geometry.current_position,
+            Some(LogicalPosition::new(100.0, 50.0))
+        );
+        assert_eq!(
+            geometry.current_size,
+            Some(LogicalSize::new(1920.0, 1080.0))
+        );
+        assert_eq!(geometry.target_position, LogicalPosition::new(960.0, 0.0));
+        assert_eq!(geometry.target_size, LogicalSize::new(1512.0, 982.0));
+
+        let competing_current_scale = logical_placement(
+            Some(PhysicalPosition::new(100, 50)),
+            Some(PhysicalSize::new(1920, 1080)),
+            2.0,
+            PhysicalPosition::new(1920, 0),
+            PhysicalSize::new(3024, 1964),
+            2.0,
+        );
+        assert_eq!(
+            geometry.target_position,
+            competing_current_scale.target_position
+        );
+        assert_eq!(geometry.target_size, competing_current_scale.target_size);
+        assert_ne!(
+            geometry.current_position,
+            competing_current_scale.current_position
+        );
+        assert_ne!(geometry.current_size, competing_current_scale.current_size);
+    }
+
+    #[test]
+    fn geometry_on_same_dpi_display_is_unchanged() {
+        let geometry = logical_placement(
+            Some(PhysicalPosition::new(10, 20)),
+            Some(PhysicalSize::new(800, 600)),
+            1.0,
+            PhysicalPosition::new(1920, 120),
+            PhysicalSize::new(2560, 1440),
+            1.0,
+        );
+
+        assert_eq!(
+            geometry.current_position,
+            Some(LogicalPosition::new(10.0, 20.0))
+        );
+        assert_eq!(geometry.current_size, Some(LogicalSize::new(800.0, 600.0)));
+        assert_eq!(
+            geometry.target_position,
+            LogicalPosition::new(1920.0, 120.0)
+        );
+        assert_eq!(geometry.target_size, LogicalSize::new(2560.0, 1440.0));
+    }
+
+    #[test]
+    fn geometry_preserves_negative_monitor_origin() {
+        let geometry = logical_placement(
+            None,
+            None,
+            1.0,
+            PhysicalPosition::new(-3840, -2160),
+            PhysicalSize::new(3840, 2160),
+            2.0,
+        );
+
+        assert_eq!(
+            geometry.target_position,
+            LogicalPosition::new(-1920.0, -1080.0)
+        );
+    }
+
+    #[test]
+    fn geometry_uses_target_scale_for_logical_size() {
+        let geometry = logical_placement(
+            None,
+            None,
+            1.0,
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(5120, 2880),
+            2.0,
+        );
+
+        assert_eq!(geometry.target_size, LogicalSize::new(2560.0, 1440.0));
+    }
 }
 fn visibility(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
     let state = app.state::<Runtime>();
