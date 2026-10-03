@@ -163,6 +163,7 @@ impl Registry {
 }
 async fn create_session(
     State(r): State<Arc<Registry>>,
+    headers: HeaderMap,
     body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Response {
     let body = match body {
@@ -213,6 +214,12 @@ async fn create_session(
         .and_then(|id| rooms.get(id).map(|h| (id, h)))
     {
         let mut inner = hub.inner.lock().unwrap();
+        if !authorized(&inner, bearer(&headers)) {
+            return error(
+                StatusCode::UNAUTHORIZED,
+                "既存セッションへの参加には管理キーが必要です。",
+            );
+        }
         let active: Vec<_> = inner.sessions.keys().cloned().collect();
         inner.tokens.retain(|token, issued| {
             active.contains(token) || issued.elapsed() < Duration::from_secs(1800)
@@ -235,6 +242,10 @@ async fn create_session(
             }),
         )
             .into_response();
+    }
+    // A stale or mistyped invitation must never create a new session.
+    if headers.contains_key("authorization") {
+        return error(StatusCode::NOT_FOUND, "参加先のセッションが存在しません。");
     }
     if rooms.len() >= 100 {
         return error(
@@ -408,20 +419,12 @@ async fn presenter(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let auth = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .unwrap_or("");
+    let auth = bearer(&headers);
     let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
     let id = uuid::Uuid::new_v4().to_string();
     {
         let mut i = h.inner.lock().unwrap();
-        let authorized = i.tokens.iter().any(|(token, issued)| {
-            (i.sessions.contains_key(token) || issued.elapsed() < Duration::from_secs(1800))
-                && bool::from(auth.as_bytes().ct_eq(token.as_bytes()))
-        });
-        if !authorized {
+        if !authorized(&i, auth) {
             return error(StatusCode::UNAUTHORIZED, "認証に失敗しました。");
         }
         if i.sessions.contains_key(auth) {
@@ -440,6 +443,19 @@ async fn presenter(
         .on_failed_upgrade(move |_| release(&failed_h, &failed_id))
         .on_upgrade(move |socket| run_session(socket, h, id, rx))
         .into_response()
+}
+fn bearer(headers: &HeaderMap) -> &str {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or("")
+}
+fn authorized(inner: &Inner, auth: &str) -> bool {
+    inner.tokens.iter().any(|(token, issued)| {
+        (inner.sessions.contains_key(token) || issued.elapsed() < Duration::from_secs(1800))
+            && bool::from(auth.as_bytes().ct_eq(token.as_bytes()))
+    })
 }
 fn release(h: &Hub, id: &str) {
     let mut i = h.inner.lock().unwrap();
@@ -523,6 +539,24 @@ mod tests {
     use super::*;
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
+    #[test]
+    fn expired_management_keys_cannot_authorize_joining() {
+        let h = Hub::new("expired".into());
+        let mut inner = h.inner.lock().unwrap();
+        inner
+            .tokens
+            .insert("expired".into(), Instant::now() - Duration::from_secs(1801));
+        assert!(!authorized(&inner, "expired"));
+        let (tx, _rx) = mpsc::channel(1);
+        inner.sessions.insert(
+            "expired".into(),
+            Session {
+                id: "active".into(),
+                tx,
+            },
+        );
+        assert!(authorized(&inner, "expired"));
+    }
     fn input() -> CommentInput {
         CommentInput {
             text: "こんにちは🎉".into(),

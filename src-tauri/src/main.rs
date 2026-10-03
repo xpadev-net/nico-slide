@@ -70,6 +70,7 @@ type BackgroundJobs = (
     Option<tokio::task::JoinHandle<()>>,
 );
 struct Runtime {
+    session_access: Mutex<Option<SessionInfo>>,
     settings: Mutex<Settings>,
     connection: Mutex<Connection>,
     visible: AtomicBool,
@@ -756,16 +757,49 @@ fn show_overlay(w: &tauri::WebviewWindow) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 #[tauri::command]
-async fn connect_server(app: tauri::AppHandle) -> Result<(), String> {
-    let result = connect_server_inner(app.clone()).await;
+fn session_access(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<SessionInfo, String> {
+    if window.label() != "main" {
+        return Err("管理画面から操作してください。".into());
+    }
+    app.state::<Runtime>()
+        .session_access
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "接続中のセッションがありません。".into())
+}
+#[tauri::command]
+async fn connect_server(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    management_token: Option<String>,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("管理画面から操作してください。".into());
+    }
+    let result = connect_server_inner(app.clone(), management_token).await;
     if let Err(ref message) = result {
         connection_message(&app, message);
     }
     result
 }
-async fn connect_server_inner(app: tauri::AppHandle) -> Result<(), String> {
+async fn connect_server_inner(
+    app: tauri::AppHandle,
+    management_token: Option<String>,
+) -> Result<(), String> {
     let state = app.state::<Runtime>();
+    let management_token = management_token.filter(|v| !v.is_empty());
+    let settings = state.settings.lock().unwrap().clone();
+    if management_token.is_some() && (settings.session_id.is_empty() || settings.local) {
+        return Err(
+            "既存セッションへの参加にはセッションIDと外部サーバーURLを指定してください。".into(),
+        );
+    }
     let mut jobs = state.jobs.lock().await;
+    *state.session_access.lock().unwrap() = None;
     if let Some(j) = jobs.0.take() {
         j.abort();
         let _ = j.await;
@@ -777,7 +811,6 @@ async fn connect_server_inner(app: tauri::AppHandle) -> Result<(), String> {
     *state.sender.lock().unwrap() = None;
     *state.connection.lock().unwrap() = Connection::default();
     connection_message(&app, "セッションを作成しています…");
-    let settings = state.settings.lock().unwrap().clone();
     let base = if settings.local {
         let listener = tokio::net::TcpListener::bind(("0.0.0.0", settings.port))
             .await
@@ -813,6 +846,9 @@ async fn connect_server_inner(app: tauri::AppHandle) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
     let mut request = client.post(format!("{base}/api/sessions"));
+    if let Some(token) = management_token {
+        request = request.bearer_auth(token);
+    }
     if !settings.session_id.is_empty() {
         request = request.json(&serde_json::json!({"id": settings.session_id}));
     }
@@ -841,6 +877,7 @@ async fn connect_server_inner(app: tauri::AppHandle) -> Result<(), String> {
             "サーバーがセッションID指定に対応していません。サーバーを更新してください。".into(),
         );
     }
+    *state.session_access.lock().unwrap() = Some(session.clone());
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
     url.set_scheme(scheme)
         .map_err(|_| "URLが正しくありません。")?;
@@ -989,6 +1026,7 @@ fn main() {
             monitors,
             save_settings,
             connect_server,
+            session_access,
             set_accepting,
             set_visible,
             clear_comments,
@@ -1003,6 +1041,7 @@ fn main() {
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .unwrap_or_default();
             app.manage(Runtime {
+                session_access: Mutex::new(None),
                 settings: Mutex::new(settings),
                 connection: Mutex::new(Connection::default()),
                 visible: AtomicBool::new(false),

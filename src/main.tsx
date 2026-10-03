@@ -161,6 +161,10 @@ function Manager() {
   const [screens, setScreens] = useState<Monitor[]>([]);
   const [server, setServer] = useState(defaults.server_url);
   const [sessionId, setSessionId] = useState("");
+  const [managementToken, setManagementToken] = useState("");
+  const [access, setAccess] = useState<{ id: string; token: string } | null>(
+    null,
+  );
   const [port, setPort] = useState(3000);
   const [local, setLocal] = useState(false);
   const [error, setError] = useState("");
@@ -212,6 +216,7 @@ function Manager() {
   async function connect() {
     setBusy(true);
     setError("");
+    setAccess(null);
     try {
       await invoke("save_settings", {
         settings: {
@@ -222,7 +227,10 @@ function Manager() {
           port,
         },
       });
-      await invoke("connect_server");
+      await invoke("connect_server", {
+        managementToken: managementToken.trim() || null,
+      });
+      setManagementToken("");
     } catch (e) {
       setError(String(e));
     } finally {
@@ -425,8 +433,18 @@ function Manager() {
           />
         </label>
         <p className="note">
-          半角英数字・ハイフン・アンダースコア、最大64文字。同じIDで同じセッションに参加できます。
+          半角英数字・ハイフン・アンダースコア、最大64文字。既存セッションへの参加には管理キーも必要です。
         </p>
+        <label className="field">
+          管理キー（既存セッションに参加する場合）
+          <input
+            type="password"
+            value={managementToken}
+            onChange={(e) => setManagementToken(e.target.value)}
+            autoComplete="off"
+            spellCheck={false}
+          />
+        </label>
         <label className="field">
           サーバーURL
           <input
@@ -463,10 +481,40 @@ function Manager() {
           </label>
         )}
         <button disabled={busy} onClick={() => void connect()}>
-          新しいセッションを作成
+          {managementToken.trim()
+            ? "既存セッションに参加"
+            : "新しいセッションを作成"}
         </button>
+        <button
+          disabled={busy || !state.connection.connected}
+          onClick={async () => {
+            if (access) {
+              setAccess(null);
+              return;
+            }
+            const value = await action("session_access");
+            if (value) setAccess(value as { id: string; token: string });
+          }}
+        >
+          {access ? "管理キーを隠す" : "他の表示アプリ用の管理キーを表示"}
+        </button>
+        {access && (
+          <div>
+            <label className="field">
+              接続中のセッションID
+              <input readOnly value={access.id} />
+            </label>
+            <label className="field">
+              共有する管理キー
+              <input readOnly value={access.token} autoComplete="off" />
+            </label>
+            <p className="note">
+              表示アプリの管理者だけに共有してください。このキーでコメントの受信と受付操作ができます。参加者には参加URLだけを共有してください。
+            </p>
+          </div>
+        )}
         <p className="note">
-          同じIDの表示アプリへコメントを共有します。受付の開始・停止は全アプリ共通です。接続が切れた場合は、同じセッションへ自動で再接続します。
+          同じIDと管理キーで表示アプリを追加できます。受付の開始・停止は全アプリ共通です。管理キーは保存しません。接続が切れた場合は、同じセッションへ自動で再接続します。
         </p>
       </details>
       <p className="note">

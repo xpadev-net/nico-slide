@@ -324,17 +324,23 @@ async fn next_event(
 async fn shared_ids_broadcast_comments_and_controls_and_survive_one_disconnect() {
     let (base, job) = fixture().await;
     let client = reqwest::Client::new();
-    let request = || {
-        client
+    let request = |token: Option<&str>| {
+        let request = client
             .post(format!("{base}/api/sessions"))
-            .json(&serde_json::json!({"id":"same-id"}))
-            .send()
+            .json(&serde_json::json!({"id":"same-id"}));
+        if let Some(token) = token {
+            request.bearer_auth(token)
+        } else {
+            request
+        }
+        .send()
     };
-    let (a, b) = tokio::join!(request(), request());
-    let (a, b) = (a.unwrap(), b.unwrap());
+    let a = request(None).await.unwrap();
     assert_eq!(a.status(), 201);
-    assert_eq!(b.status(), 201);
     let a: SessionInfo = a.json().await.unwrap();
+    assert_eq!(request(None).await.unwrap().status(), 401);
+    let b = request(Some(&a.token)).await.unwrap();
+    assert_eq!(b.status(), 201);
     let b: SessionInfo = b.json().await.unwrap();
     assert_eq!(a.id, b.id);
     assert_ne!(a.token, b.token);
@@ -366,7 +372,7 @@ async fn shared_ids_broadcast_comments_and_controls_and_survive_one_disconnect()
     assert_eq!(ea["type"], "comment");
     assert_eq!(ea, eb);
     // A new presenter joins the current accepting state without stopping the others.
-    let c: SessionInfo = request().await.unwrap().json().await.unwrap();
+    let c: SessionInfo = request(Some(&b.token)).await.unwrap().json().await.unwrap();
     let (mut wc, _) = tokio_tungstenite::connect_async(ws_request(&base, &c, &c.token))
         .await
         .unwrap();
@@ -415,6 +421,82 @@ async fn shared_ids_broadcast_comments_and_controls_and_survive_one_disconnect()
         .await
         .unwrap();
     assert_eq!(next_event(&mut wa).await["accepting"], false);
+    job.abort();
+}
+
+#[tokio::test]
+async fn public_ids_cannot_grant_management_access() {
+    let (base, job) = fixture().await;
+    let client = reqwest::Client::new();
+    let automatic = session(&client, &base).await;
+    let other = session(&client, &base).await;
+    let custom: SessionInfo = client
+        .post(format!("{base}/api/sessions"))
+        .json(&serde_json::json!({"id":"public-event"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for target in [&automatic, &custom] {
+        for token in [None, Some("wrong"), Some(other.token.as_str())] {
+            let request = client
+                .post(format!("{base}/api/sessions"))
+                .json(&serde_json::json!({"id":target.id}));
+            let response = if let Some(token) = token {
+                request.bearer_auth(token)
+            } else {
+                request
+            }
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(response.status(), 401);
+            let body = response.text().await.unwrap();
+            assert!(!body.contains(&target.token));
+        }
+        let joined: SessionInfo = client
+            .post(format!("{base}/api/sessions"))
+            .bearer_auth(&target.token)
+            .json(&serde_json::json!({"id":target.id}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_ne!(joined.token, target.token);
+        assert_eq!(joined.id, target.id);
+        let public = client
+            .get(format!("{base}/api/sessions/{}/status", target.id))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!public.contains(&target.token));
+        assert!(!public.contains(&joined.token));
+        assert!(!joined.participant_url.contains(&joined.token));
+    }
+    let response = client
+        .post(format!("{base}/api/sessions"))
+        .bearer_auth(&automatic.token)
+        .json(&serde_json::json!({"id":"missing"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    assert_eq!(
+        client
+            .get(format!("{base}/api/sessions/missing/status"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
     job.abort();
 }
 

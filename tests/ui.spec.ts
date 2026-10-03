@@ -232,6 +232,43 @@ test("management saves a custom session ID and can return to automatic IDs", asy
     .toBe("");
 });
 
+test("management keys are passed only to connection and never saved in settings", async ({
+  page,
+}) => {
+  await page.goto("/tests/harness.html");
+  await page.getByText("接続設定", { exact: true }).click();
+  await page
+    .getByRole("button", { name: "他の表示アプリ用の管理キーを表示" })
+    .click();
+  await expect(
+    page.getByLabel("共有する管理キー", { exact: true }),
+  ).toHaveValue("fixture-management-key");
+  await page.getByRole("button", { name: "管理キーを隠す" }).click();
+  await expect(
+    page.getByLabel("共有する管理キー", { exact: true }),
+  ).toHaveCount(0);
+  await page
+    .getByLabel("セッションID（任意）", { exact: true })
+    .fill("shared-session");
+  const key = page.getByLabel("管理キー（既存セッションに参加する場合）", {
+    exact: true,
+  });
+  await key.fill("fixture-management-key");
+  await expect(key).toHaveAttribute("type", "password");
+  await page
+    .getByRole("button", { name: "既存セッションに参加", exact: true })
+    .click();
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as any).lastConnect.managementToken),
+    )
+    .toBe("fixture-management-key");
+  await expect(key).toHaveValue("");
+  expect(
+    await page.evaluate(() => JSON.stringify((window as any).fixture)),
+  ).not.toContain("fixture-management-key");
+});
+
 test("overlay keeps rendering when animation frames are suspended", async ({
   page,
 }) => {
