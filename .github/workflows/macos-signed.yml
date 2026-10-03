@@ -98,7 +98,7 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$app"
           spctl --assess --type execute --verbose=2 "$app"
           xcrun stapler validate "$app"
-          lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/nico-slide"
+          lipo "$app/Contents/MacOS/nico-slide" -verify_arch arm64 x86_64
           for dmg in target/universal-apple-darwin/release/bundle/dmg/*.dmg; do
             xcrun stapler validate "$dmg"
           done
