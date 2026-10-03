@@ -113,6 +113,21 @@ Windows実機では起動・内蔵サーバーのセッション発行・QR表�
 
 GitHub ActionsでWindows/macOSのビルド、LinuxサーバーテストとDockerビルドを行います。実行結果はリポジトリのActionsタブで確認できます。CIのビルド成功と実機での透過表示・操作確認は別です。
 
+### macOSの署名・公証
+
+`Signed macOS application` ワークフローを手動実行するか、`v*` タグをpushすると、Apple SiliconとIntelに対応するUniversalアプリをDeveloper IDで署名・公証します。通常のpush/PRチェックでは署名用Secretsを使用しません。
+
+リポジトリのActions Secretsに以下を登録します。秘密鍵やパスワードはリポジトリ、ログ、Issueに保存しないでください。
+
+- `APPLE_CERTIFICATE`: 秘密鍵を含むDeveloper ID Application証明書の `.p12` をbase64化した値。
+- `APPLE_CERTIFICATE_PASSWORD`: `.p12` のエクスポートパスワード。
+- 公証は `APPLE_API_KEY`（Key ID）、`APPLE_API_ISSUER`（Issuer ID）、`APPLE_API_PRIVATE_KEY`（`.p8` の内容）を登録します。Team APIキーを使用します。
+- APIキーの代わりに `APPLE_ID`、`APPLE_PASSWORD`（Apple IDの通常のパスワードではなくアプリ用パスワード）、`APPLE_TEAM_ID` を登録することもできます。
+
+Apple Developerサイトからダウンロードした `.cer` だけでは署名できません。証明書の作成に使った秘密鍵と組み合わせた `.p12` が必要です。詳細は[TauriのmacOS署名手順](https://v2.tauri.app/distribute/sign/macos/)を参照してください。
+
+成功時の `nico-slide-macos-signed-universal` Artifactには、署名・公証済みの `.app` を格納したZIPとDMGが入ります。ワークフローは署名、Gatekeeper、公証チケット、両CPU向け実行ファイルを検証し、一時キーチェーンと認証ファイルを終了時に削除します。
+
 実機受け入れチェック:
 
 - Windows PowerPoint・ブラウザー、macOS Keynote・PowerPoint・ブラウザーの全画面スライドへの重ね表示。
