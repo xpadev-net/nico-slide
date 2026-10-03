@@ -335,3 +335,23 @@ test("participant posts from a custom session URL to connected presenters", asyn
     ws.close();
   }
 });
+
+test("clearing a Retina canvas does not accumulate drawing scale", async ({
+  page,
+}) => {
+  await page.goto("/?overlay");
+  const result = await page.evaluate(async () => {
+    const { LiveRenderer } = await import("/src/renderer.ts");
+    const canvas = document.querySelector("canvas")!;
+    canvas.width = 2880;
+    canvas.height = 1800;
+    const renderer = new LiveRenderer(canvas, 1);
+    const context = canvas.getContext("2d")!;
+    const initial = context.getTransform();
+    for (let i = 0; i < 20; i++) renderer.clear();
+    const after = context.getTransform();
+    renderer.destroy();
+    return { initial: [initial.a, initial.d], after: [after.a, after.d] };
+  });
+  expect(result.after).toEqual(result.initial);
+});

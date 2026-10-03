@@ -43,6 +43,12 @@ export class LiveRenderer {
     this.renderer = this.create([]);
   }
   private create(data: FormattedCommentInput[]) {
+    // CanvasRenderer keeps the context transform when destroyed, and the next
+    // NiconiComments instance multiplies it by the canvas-to-1920x1080 scale.
+    // Reset before every recreation (clear/rotation/resize), especially on Retina.
+    const context = this.canvas.getContext("2d");
+    context?.setTransform(1, 0, 0, 1, 0, 0);
+    context?.clearRect(0, 0, this.canvas.width, this.canvas.height);
     // An explicit 2D renderer can be destroyed/recreated on this canvas without
     // WebGL context loss; this is required by bounded-lifetime timeline rotation.
     const surface = new NiconiComments.internal.renderer.CanvasRenderer(
