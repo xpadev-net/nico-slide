@@ -7,7 +7,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
 };
-use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize};
+use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size};
+#[cfg(any(target_os = "macos", test))]
+use tauri::{LogicalPosition, LogicalSize};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
@@ -116,6 +118,7 @@ fn monitors(app: tauri::AppHandle) -> Result<Vec<MonitorInfo>, String> {
         })
         .collect())
 }
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, PartialEq)]
 struct LogicalPlacement {
     current_position: Option<LogicalPosition<f64>>,
@@ -123,6 +126,7 @@ struct LogicalPlacement {
     target_position: LogicalPosition<f64>,
     target_size: LogicalSize<f64>,
 }
+#[cfg(any(target_os = "macos", test))]
 fn logical_placement(
     current_position: Option<PhysicalPosition<i32>>,
     current_size: Option<PhysicalSize<u32>>,
@@ -137,6 +141,46 @@ fn logical_placement(
         current_size: current_size.map(|size| size.to_logical(current_scale_factor)),
         target_position: target_position.to_logical(target_scale_factor),
         target_size: target_size.to_logical(target_scale_factor),
+    }
+}
+
+fn overlay_placement(
+    current_position: Option<PhysicalPosition<i32>>,
+    current_size: Option<PhysicalSize<u32>>,
+    current_scale_factor: f64,
+    target_position: PhysicalPosition<i32>,
+    target_size: PhysicalSize<u32>,
+    target_scale_factor: f64,
+) -> (Option<Position>, Option<Size>) {
+    #[cfg(target_os = "macos")]
+    {
+        // AppKit uses points. Convert each monitor with its own backing scale.
+        let geometry = logical_placement(
+            current_position,
+            current_size,
+            current_scale_factor,
+            target_position,
+            target_size,
+            target_scale_factor,
+        );
+        (
+            (geometry.current_position != Some(geometry.target_position))
+                .then_some(geometry.target_position.into()),
+            (geometry.current_size != Some(geometry.target_size))
+                .then_some(geometry.target_size.into()),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Windows uses physical desktop coordinates. Logical arguments would be
+        // multiplied by the window's current DPI, which can still be the OLD
+        // monitor's DPI while moving. Physical arguments also preserve negative
+        // origins and remain correct when a pending DPI change resizes the window.
+        let _ = (current_scale_factor, target_scale_factor);
+        (
+            (current_position != Some(target_position)).then_some(target_position.into()),
+            (current_size != Some(target_size)).then_some(target_size.into()),
+        )
     }
 }
 fn place_overlay(app: &tauri::AppHandle) -> Result<(), String> {
@@ -158,7 +202,7 @@ fn place_overlay(app: &tauri::AppHandle) -> Result<(), String> {
         .get_webview_window("overlay")
         .ok_or("表示ウィンドウがありません。")?;
     let current_scale_factor = w.scale_factor().map_err(|e| e.to_string())?;
-    let geometry = logical_placement(
+    let (position, size) = overlay_placement(
         w.outer_position().ok(),
         w.inner_size().ok(),
         current_scale_factor,
@@ -166,13 +210,11 @@ fn place_overlay(app: &tauri::AppHandle) -> Result<(), String> {
         *m.size(),
         m.scale_factor(),
     );
-    if geometry.current_position != Some(geometry.target_position) {
-        w.set_position(geometry.target_position)
-            .map_err(|e| e.to_string())?;
+    if let Some(position) = position {
+        w.set_position(position).map_err(|e| e.to_string())?;
     }
-    if geometry.current_size != Some(geometry.target_size) {
-        w.set_size(geometry.target_size)
-            .map_err(|e| e.to_string())?;
+    if let Some(size) = size {
+        w.set_size(size).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -180,6 +222,72 @@ fn place_overlay(app: &tauri::AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_monitor_moves_use_exact_pixels_at_every_dpi() {
+        for current_scale in [1.0, 1.25, 1.5, 2.0] {
+            for target_scale in [1.0, 1.25, 1.5, 2.0] {
+                for origin in [(1920, 0), (-3840, -2160), (0, 1080)] {
+                    let target_position = PhysicalPosition::new(origin.0, origin.1);
+                    let target_size = PhysicalSize::new(3840, 2160);
+                    let (position, size) = overlay_placement(
+                        Some(PhysicalPosition::new(0, 0)),
+                        Some(PhysicalSize::new(1920, 1080)),
+                        current_scale,
+                        target_position,
+                        target_size,
+                        target_scale,
+                    );
+                    // Model Tao's conversion before and after WM_DPICHANGED.
+                    // Passing logical coordinates regresses this assertion.
+                    for window_scale in [current_scale, target_scale] {
+                        assert_eq!(
+                            position.unwrap().to_physical::<i32>(window_scale),
+                            target_position
+                        );
+                        assert_eq!(size.unwrap().to_physical::<u32>(window_scale), target_size);
+                    }
+                    assert_eq!(
+                        overlay_placement(
+                            Some(target_position),
+                            Some(target_size),
+                            target_scale,
+                            target_position,
+                            target_size,
+                            target_scale,
+                        ),
+                        (None, None)
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_reapplies_bounds_after_dpi_resize() {
+        let position = PhysicalPosition::new(-2560, 0);
+        let size = PhysicalSize::new(2560, 1440);
+        assert_eq!(
+            overlay_placement(
+                Some(position),
+                Some(PhysicalSize::new(3840, 2160)),
+                1.5,
+                position,
+                size,
+                1.5,
+            ),
+            (None, Some(Size::Physical(size)))
+        );
+        assert_eq!(
+            overlay_placement(None, None, 1.0, position, size, 1.5),
+            (
+                Some(Position::Physical(position)),
+                Some(Size::Physical(size))
+            )
+        );
+    }
 
     #[test]
     fn geometry_from_retina_to_standard_display() {
