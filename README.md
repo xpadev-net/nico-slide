@@ -115,7 +115,7 @@ GitHub ActionsでWindows/macOSのビルド、LinuxサーバーテストとDocker
 
 ### macOSの署名・公証
 
-`master` へのpush、`v*` タグのpush、または `Signed macOS application` ワークフローの手動実行で、Apple SiliconとIntelに対応するUniversalアプリをDeveloper IDで署名・公証します。通常の `Check` ワークフローとPRチェックでは署名用Secretsを使用しません。
+`Signed macOS application` ワークフローを手動実行するか、`v*` タグをpushすると、Apple SiliconとIntelに対応するUniversalアプリをDeveloper IDで署名・公証します。通常の `Check` ワークフローとPRチェックでは署名用Secretsを使用しません。
 
 リポジトリのActions Secretsに以下を登録します。秘密鍵やパスワードはリポジトリ、ログ、Issueに保存しないでください。
 
