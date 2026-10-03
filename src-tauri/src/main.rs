@@ -346,6 +346,18 @@ fn place_overlay(app: &tauri::AppHandle) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn joining_requires_an_id_and_remote_mode_but_creation_does_not() {
+        let mut settings = Settings::default();
+        assert!(validate_join_settings(&settings, Some("key")).is_err());
+        assert!(validate_join_settings(&settings, None).is_ok());
+        settings.session_id = "conference".into();
+        assert!(validate_join_settings(&settings, Some("key")).is_ok());
+        settings.local = true;
+        assert!(validate_join_settings(&settings, Some("key")).is_err());
+        assert!(validate_join_settings(&settings, None).is_ok());
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_monitor_moves_use_exact_pixels_at_every_dpi() {
@@ -780,7 +792,10 @@ async fn connect_server(
     if window.label() != "main" {
         return Err("管理画面から操作してください。".into());
     }
-    let result = connect_server_inner(app.clone(), management_token).await;
+    let management_token = management_token.filter(|v| !v.is_empty());
+    let settings = app.state::<Runtime>().settings.lock().unwrap().clone();
+    validate_join_settings(&settings, management_token.as_deref())?;
+    let result = connect_server_inner(app.clone(), settings, management_token).await;
     if let Err(ref message) = result {
         connection_message(&app, message);
     }
@@ -788,16 +803,10 @@ async fn connect_server(
 }
 async fn connect_server_inner(
     app: tauri::AppHandle,
+    settings: Settings,
     management_token: Option<String>,
 ) -> Result<(), String> {
     let state = app.state::<Runtime>();
-    let management_token = management_token.filter(|v| !v.is_empty());
-    let settings = state.settings.lock().unwrap().clone();
-    if management_token.is_some() && (settings.session_id.is_empty() || settings.local) {
-        return Err(
-            "既存セッションへの参加にはセッションIDと外部サーバーURLを指定してください。".into(),
-        );
-    }
     let mut jobs = state.jobs.lock().await;
     *state.session_access.lock().unwrap() = None;
     if let Some(j) = jobs.0.take() {
@@ -896,6 +905,17 @@ async fn connect_server_inner(
         rx,
     )));
     broadcast(&app);
+    Ok(())
+}
+fn validate_join_settings(
+    settings: &Settings,
+    management_token: Option<&str>,
+) -> Result<(), String> {
+    if management_token.is_some() && (settings.session_id.is_empty() || settings.local) {
+        return Err(
+            "既存セッションへの参加にはセッションIDと外部サーバーURLを指定してください。".into(),
+        );
+    }
     Ok(())
 }
 async fn connection_loop(

@@ -214,6 +214,12 @@ function Manager() {
     };
   }, []);
   async function connect() {
+    if (managementToken.trim() && (!sessionId.trim() || local)) {
+      setError(
+        "既存セッションへの参加にはセッションIDと外部サーバーURLを指定してください。",
+      );
+      return;
+    }
     setBusy(true);
     setError("");
     setAccess(null);

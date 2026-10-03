@@ -232,6 +232,45 @@ test("management saves a custom session ID and can return to automatic IDs", asy
     .toBe("");
 });
 
+test("invalid join settings preserve the active presenter and saved settings", async ({
+  page,
+}) => {
+  await page.goto("/tests/harness.html");
+  await page.getByRole("button", { name: "受付を開始", exact: true }).click();
+  await page.getByText("接続設定", { exact: true }).click();
+  await page
+    .getByLabel("管理キー（既存セッションに参加する場合）", { exact: true })
+    .fill("key");
+  for (const local of [false, true]) {
+    if (local) {
+      await page
+        .getByLabel("セッションID（任意）", { exact: true })
+        .fill("conference");
+      await page.getByLabel("このPCでサーバーを起動").check();
+    }
+    await page
+      .getByRole("button", { name: "既存セッションに参加", exact: true })
+      .click();
+    await expect(
+      page.getByText(
+        "既存セッションへの参加にはセッションIDと外部サーバーURLを指定してください。",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "受付を停止", exact: true }),
+    ).toBeEnabled();
+    expect(
+      await page.evaluate(() => ({
+        connected: (window as any).fixture.connection.connected,
+        local: (window as any).fixture.settings.local,
+        id: (window as any).fixture.settings.session_id,
+        token: (window as any).lastConnect?.managementToken ?? null,
+      })),
+    ).toEqual({ connected: true, local: false, id: "", token: null });
+  }
+});
+
 test("management keys are passed only to connection and never saved in settings", async ({
   page,
 }) => {
@@ -338,7 +377,7 @@ test("hidden comments are discarded instead of replayed after showing", async ({
   ).toBe(false);
 });
 
-test("participant posts from a custom session URL to connected presenters", async ({
+test("participant posts using a separate public URL for a custom session", async ({
   page,
   request,
 }) => {
@@ -347,6 +386,9 @@ test("participant posts from a custom session URL to connected presenters", asyn
   });
   expect(response.status()).toBe(201);
   const session = await response.json();
+  expect(new URL(session.participant_url).pathname).not.toBe(
+    `/s/${session.id}`,
+  );
   const ws = new NativeWebSocket(
     `ws://127.0.0.1:3000/api/sessions/${session.id}/presenter`,
     { headers: { Authorization: `Bearer ${session.token}` } },

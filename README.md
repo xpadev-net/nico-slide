@@ -49,7 +49,7 @@ cargo run -p nico-server
 
 ポート競合は画面に表示され、変更後に再接続できます。設定はOSのアプリ設定フォルダーの `net.xpadev.nico-slide/settings.json` に保存します。管理トークンとコメント履歴はディスクに保存しません。
 
-「接続設定」の「セッションID（任意）」に `conference-2026` などを指定すると、参加URLは `/s/conference-2026` になります。半角英数字・ハイフン・アンダースコアの1〜64文字で、大文字・小文字を区別します。空欄なら自動生成します。
+「接続設定」の「セッションID（任意）」に `conference-2026` などの管理用IDを指定できます。参加URLは管理用IDとは別のランダムIDを使う `/s/{参加ID}` です。新規作成のたびに参加IDを発行し直すため、期限切れやサーバー再起動後に同じ管理用IDを再利用しても、古い参加URLから新しいセッションへの投稿はできません。半角英数字・ハイフン・アンダースコアの1〜64文字で、大文字・小文字を区別します。空欄なら自動生成します。
 
 表示アプリを追加するには、接続中の管理画面で「他の表示アプリ用の管理キーを表示」を押し、セッションIDと管理キーを表示アプリの管理者に共有してください。追加するアプリでは「このPCでサーバーを起動」をオフにし、同じサーバーURL・セッションID・管理キーを入力して「既存セッションに参加」を押します。同じ管理キーを複数の表示アプリで共有できます。接続用トークンは各アプリに個別発行されるため、元のアプリの接続を奪いません。コメントの受信と受付開始・停止は全表示アプリ共通です。
 
@@ -60,13 +60,15 @@ cargo run -p nico-server
 | メソッド・パス | 機能 |
 |---|---|
 | `POST /api/sessions` | セッション発行。任意で `{"id":"conference-2026"}` を指定。既存IDに参加する場合は `Authorization: Bearer {管理キー}` 必須。`id`, `token`, `participant_url` を返す |
-| `GET /s/{id}` | 参加者の投稿画面 |
-| `GET /api/sessions/{id}/status` | `connected`, `accepting` |
-| `POST /api/sessions/{id}/comments` | `{text,color,size,position}` を受理。202と`{id,accepted:true}` |
+| `GET /s/{participant_id}` | 参加者の投稿画面 |
+| `GET /api/sessions/{participant_id}/status` | `connected`, `accepting` |
+| `POST /api/sessions/{participant_id}/comments` | `{text,color,size,position}` を受理。202と`{id,accepted:true}` |
 | `GET /api/sessions/{id}/presenter` | WebSocket。`Authorization: Bearer {token}` 必須 |
 | `GET /health` | ヘルスチェック |
 
 WebSocketは1セッションにつき複数の表示アプリを接続できます。追加アプリは既存アプリの管理キー（`token`）をAuthorizationヘッダーに指定し、同じIDで `POST /api/sessions` を呼んで個別の接続トークンを取得してください。1接続トークンにつき同時接続は1台です。管理キー付きで存在しないセッションを指定した場合は404とし、新規作成しません。管理操作は `{"type":"set_accepting","accepting":true}`、応答は `{"type":"status","connected":true,"accepting":true}`、コメントは `{"type":"comment","comment":{"id":"…","text":"…","color":"white","size":"medium","position":"flow"}}` です。tokenは参加URL・QR・公開statusに含めません。
+
+`participant_id` は返された `participant_url` の末尾から取得します。投稿・statusには参加ID、表示アプリの接続には管理用の `id` を使います。管理用IDを参加IDとして受け付ける互換経路はありません。旧参加URLは使えなくなるため、更新後は新しいQRを配布してください。
 
 旧サーバーはIDだけで管理トークンを発行するため、アプリだけでなくサーバーも更新してください。既存IDへのキーなし参加を行う旧アプリは、新サーバーでは401になります。
 
