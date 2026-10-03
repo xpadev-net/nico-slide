@@ -1,4 +1,5 @@
 use axum::{
+    body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         DefaultBodyLimit, Path, State,
@@ -16,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const QUEUE_CAPACITY: usize = 128;
 pub const COLORS: [&str; 8] = [
@@ -77,22 +78,24 @@ struct Session {
     tx: mpsc::Sender<Comment>,
 }
 struct Inner {
-    session: Option<Session>,
+    sessions: HashMap<String, Session>,
+    tokens: HashMap<String, Instant>,
     accepting: bool,
     burst_start: Instant,
     burst_count: u32,
     touched: Instant,
 }
 pub struct Hub {
-    token: String,
+    accepting_tx: watch::Sender<bool>,
     inner: Mutex<Inner>,
 }
 impl Hub {
     pub fn new(token: String) -> Arc<Self> {
         Arc::new(Self {
-            token,
+            accepting_tx: watch::channel(false).0,
             inner: Mutex::new(Inner {
-                session: None,
+                sessions: HashMap::new(),
+                tokens: HashMap::from([(token, Instant::now())]),
                 accepting: false,
                 burst_start: Instant::now(),
                 burst_count: 0,
@@ -103,8 +106,8 @@ impl Hub {
     fn status(&self) -> Status {
         let i = self.inner.lock().unwrap();
         Status {
-            connected: i.session.is_some(),
-            accepting: i.session.is_some() && i.accepting,
+            connected: !i.sessions.is_empty(),
+            accepting: !i.sessions.is_empty() && i.accepting,
         }
     }
 }
@@ -119,6 +122,24 @@ pub struct SessionInfo {
     pub id: String,
     pub token: String,
     pub participant_url: String,
+}
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRequest {
+    pub id: Option<String>,
+}
+pub fn validate_session_id(id: &str) -> Result<(), &'static str> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
+        return Err(
+            "セッションIDは半角英数字・ハイフン・アンダースコアの1〜64文字で指定してください。",
+        );
+    }
+    Ok(())
 }
 impl Registry {
     pub fn new(public_url: String) -> Arc<Self> {
@@ -135,12 +156,38 @@ impl Registry {
             .get(id)
             .filter(|h| {
                 let i = h.inner.lock().unwrap();
-                i.session.is_some() || i.touched.elapsed() < Duration::from_secs(1800)
+                !i.sessions.is_empty() || i.touched.elapsed() < Duration::from_secs(1800)
             })
             .cloned()
     }
 }
-async fn create_session(State(r): State<Arc<Registry>>) -> Response {
+async fn create_session(
+    State(r): State<Arc<Registry>>,
+    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+) -> Response {
+    let body = match body {
+        Ok(body) => body,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "リクエストが大きすぎます。"),
+    };
+    let request: SessionRequest = if body.is_empty() {
+        SessionRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(request) => request,
+            Err(_) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "セッション作成データが正しくありません。",
+                )
+            }
+        }
+    };
+    let requested_id = request.id.filter(|id| !id.is_empty());
+    if let Some(id) = &requested_id {
+        if let Err(message) = validate_session_id(id) {
+            return error(StatusCode::BAD_REQUEST, message);
+        }
+    }
     let mut rate = r.creation.lock().unwrap();
     if rate.0.elapsed() >= Duration::from_secs(60) {
         *rate = (Instant::now(), 0);
@@ -154,20 +201,53 @@ async fn create_session(State(r): State<Arc<Registry>>) -> Response {
     let mut rooms = r.rooms.lock().unwrap();
     rooms.retain(|_, h| {
         let i = h.inner.lock().unwrap();
-        i.session.is_some() || i.touched.elapsed() < Duration::from_secs(1800)
+        !i.sessions.is_empty() || i.touched.elapsed() < Duration::from_secs(1800)
     });
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    if let Some((id, hub)) = requested_id
+        .as_ref()
+        .and_then(|id| rooms.get(id).map(|h| (id, h)))
+    {
+        let mut inner = hub.inner.lock().unwrap();
+        let active: Vec<_> = inner.sessions.keys().cloned().collect();
+        inner.tokens.retain(|token, issued| {
+            active.contains(token) || issued.elapsed() < Duration::from_secs(1800)
+        });
+        if inner.tokens.len() >= 100 {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "このセッションへの参加数が上限に達しました。",
+            );
+        }
+        inner.tokens.insert(token.clone(), Instant::now());
+        inner.touched = Instant::now();
+        rate.1 += 1;
+        return (
+            StatusCode::CREATED,
+            Json(SessionInfo {
+                id: id.clone(),
+                token,
+                participant_url: format!("{}/s/{id}", r.public_url),
+            }),
+        )
+            .into_response();
+    }
     if rooms.len() >= 100 {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "セッション数の上限に達しました。",
         );
     }
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    let token = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
+    let id = requested_id.unwrap_or_else(|| loop {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        if !rooms.contains_key(&id) {
+            break id;
+        }
+    });
     rooms.insert(id.clone(), Hub::new(token.clone()));
     rate.1 += 1;
     (
@@ -237,6 +317,7 @@ pub fn router(registry: Arc<Registry>) -> Router {
         .route("/api/sessions/{id}/comments", post(session_submit))
         .route("/api/sessions/{id}/presenter", get(session_presenter))
         .layer(DefaultBodyLimit::max(4096))
+        .layer(axum::middleware::from_fn(log_http_errors))
         .layer(axum::middleware::map_response(|mut response: Response| async move {
             let h = response.headers_mut();
             h.insert("cache-control", "no-store".parse().unwrap());
@@ -244,6 +325,26 @@ pub fn router(registry: Arc<Registry>) -> Router {
             h.insert("content-security-policy", "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'".parse().unwrap());
             response
         })).with_state(registry)
+}
+async fn log_http_errors(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let method = request.method().clone();
+    let route = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|path| path.as_str().to_string())
+        .unwrap_or_else(|| "unmatched".into());
+    let response = next.run(request).await;
+    if response.status().is_client_error() || response.status().is_server_error() {
+        // Log only the route template: never tokens, request bodies or session IDs.
+        eprintln!(
+            "HTTP error method={method} route={route} status={}",
+            response.status().as_u16()
+        );
+    }
+    response
 }
 fn error(code: StatusCode, message: &str) -> Response {
     (code, Json(serde_json::json!({"error": message}))).into_response()
@@ -253,7 +354,7 @@ async fn submit(State(h): State<Arc<Hub>>, Json(mut input): Json<CommentInput>) 
         return error(StatusCode::BAD_REQUEST, e);
     }
     let mut i = h.inner.lock().unwrap();
-    if !i.accepting || i.session.is_none() {
+    if !i.accepting || i.sessions.is_empty() {
         return error(
             StatusCode::CONFLICT,
             "現在、コメントの受付を停止しています。",
@@ -274,23 +375,32 @@ async fn submit(State(h): State<Arc<Hub>>, Json(mut input): Json<CommentInput>) 
         input,
     };
     let id = comment.id.clone();
-    match i.session.as_ref().unwrap().tx.try_send(comment) {
-        Ok(()) => {
-            i.burst_count += 1;
-            (
-                StatusCode::ACCEPTED,
-                Json(serde_json::json!({"id": id, "accepted": true})),
-            )
-                .into_response()
+    let mut delivered = false;
+    let mut full = false;
+    for session in i.sessions.values() {
+        match session.tx.try_send(comment.clone()) {
+            Ok(()) => delivered = true,
+            Err(mpsc::error::TrySendError::Full(_)) => full = true,
+            Err(_) => {}
         }
-        Err(mpsc::error::TrySendError::Full(_)) => error(
+    }
+    if delivered {
+        i.burst_count += 1;
+        (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({"id": id, "accepted": true})),
+        )
+            .into_response()
+    } else if full {
+        error(
             StatusCode::TOO_MANY_REQUESTS,
             "表示が混雑しています。少し待って再送してください。",
-        ),
-        Err(_) => error(
+        )
+    } else {
+        error(
             StatusCode::SERVICE_UNAVAILABLE,
             "表示アプリとの接続が切れています。",
-        ),
+        )
     }
 }
 async fn presenter(
@@ -303,18 +413,25 @@ async fn presenter(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .unwrap_or("");
-    if !bool::from(auth.as_bytes().ct_eq(h.token.as_bytes())) {
-        return error(StatusCode::UNAUTHORIZED, "認証に失敗しました。");
-    }
     let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
     let id = uuid::Uuid::new_v4().to_string();
     {
         let mut i = h.inner.lock().unwrap();
-        if i.session.is_some() {
-            return error(StatusCode::CONFLICT, "別の表示アプリが接続しています。");
+        let authorized = i.tokens.iter().any(|(token, issued)| {
+            (i.sessions.contains_key(token) || issued.elapsed() < Duration::from_secs(1800))
+                && bool::from(auth.as_bytes().ct_eq(token.as_bytes()))
+        });
+        if !authorized {
+            return error(StatusCode::UNAUTHORIZED, "認証に失敗しました。");
         }
-        i.session = Some(Session { id: id.clone(), tx });
-        i.accepting = false;
+        if i.sessions.contains_key(auth) {
+            return error(
+                StatusCode::CONFLICT,
+                "この管理トークンの表示アプリは既に接続しています。",
+            );
+        }
+        i.sessions
+            .insert(auth.to_string(), Session { id: id.clone(), tx });
     }
     let failed_h = h.clone();
     let failed_id = id.clone();
@@ -326,16 +443,26 @@ async fn presenter(
 }
 fn release(h: &Hub, id: &str) {
     let mut i = h.inner.lock().unwrap();
-    if i.session.as_ref().map(|s| s.id.as_str()) == Some(id) {
-        i.session = None;
-        i.accepting = false;
-        i.touched = Instant::now();
+    let token = i
+        .sessions
+        .iter()
+        .find(|(_, s)| s.id == id)
+        .map(|(token, _)| token.clone());
+    if let Some(token) = token {
+        i.sessions.remove(&token);
+        i.tokens.insert(token, Instant::now());
+        if i.sessions.is_empty() {
+            i.accepting = false;
+            h.accepting_tx.send_replace(false);
+            i.touched = Instant::now();
+        }
     }
 }
 async fn run_session(mut ws: WebSocket, h: Arc<Hub>, id: String, mut rx: mpsc::Receiver<Comment>) {
+    let mut accepting = h.accepting_tx.subscribe();
     let initial = ServerEvent::Status {
         connected: true,
-        accepting: false,
+        accepting: *accepting.borrow_and_update(),
     };
     if ws
         .send(Message::Text(
@@ -351,6 +478,10 @@ async fn run_session(mut ws: WebSocket, h: Arc<Hub>, id: String, mut rx: mpsc::R
     let mut last_seen = Instant::now();
     loop {
         let outbound = tokio::select! {
+            changed = accepting.changed() => {
+                if changed.is_err() { break; }
+                Message::Text(serde_json::to_string(&ServerEvent::Status { connected: true, accepting: *accepting.borrow_and_update() }).unwrap().into())
+            },
             _ = heartbeat.tick() => {
                 if last_seen.elapsed() > Duration::from_secs(15) { break; }
                 Message::Ping(vec![].into())
@@ -360,8 +491,10 @@ async fn run_session(mut ws: WebSocket, h: Arc<Hub>, id: String, mut rx: mpsc::R
                     Some(Ok(Message::Text(text))) => {
                         last_seen = Instant::now();
                         if let Ok(Control::SetAccepting { accepting }) = serde_json::from_str(&text) {
-                            h.inner.lock().unwrap().accepting = accepting;
-                            Message::Text(serde_json::to_string(&ServerEvent::Status { connected: true, accepting }).unwrap().into())
+                            let mut inner = h.inner.lock().unwrap();
+                            inner.accepting = accepting;
+                            h.accepting_tx.send_replace(accepting);
+                            continue;
                         } else { continue; }
                     },
                     Some(Ok(Message::Ping(v))) => { last_seen = Instant::now(); Message::Pong(v) },
@@ -433,7 +566,8 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         {
             let mut i = h.inner.lock().unwrap();
-            i.session = Some(Session { id: "a".into(), tx });
+            i.sessions
+                .insert("secret".into(), Session { id: "a".into(), tx });
             i.accepting = true;
         }
         assert_eq!(post_to(h.clone()).await, StatusCode::ACCEPTED);
@@ -443,12 +577,48 @@ mod tests {
         assert!(!h.status().accepting);
     }
     #[tokio::test]
+    async fn full_presenter_queue_does_not_block_other_presenters() {
+        let h = Hub::new("secret".into());
+        let (slow_tx, _slow_rx) = mpsc::channel(1);
+        slow_tx
+            .try_send(Comment {
+                id: "old".into(),
+                input: input(),
+            })
+            .unwrap();
+        let (fast_tx, mut fast_rx) = mpsc::channel(1);
+        {
+            let mut i = h.inner.lock().unwrap();
+            i.sessions.insert(
+                "slow".into(),
+                Session {
+                    id: "slow".into(),
+                    tx: slow_tx,
+                },
+            );
+            i.sessions.insert(
+                "fast".into(),
+                Session {
+                    id: "fast".into(),
+                    tx: fast_tx,
+                },
+            );
+            i.accepting = true;
+        }
+        assert_eq!(post_to(h.clone()).await, StatusCode::ACCEPTED);
+        assert_eq!(fast_rx.recv().await.unwrap().input.text, input().text);
+        release(&h, "fast");
+        assert!(h.status().accepting);
+        assert_eq!(post_to(h).await, StatusCode::TOO_MANY_REQUESTS);
+    }
+    #[tokio::test]
     async fn burst_is_bounded() {
         let h = Hub::new("secret".into());
         let (tx, _rx) = mpsc::channel(128);
         {
             let mut i = h.inner.lock().unwrap();
-            i.session = Some(Session { id: "a".into(), tx });
+            i.sessions
+                .insert("secret".into(), Session { id: "a".into(), tx });
             i.accepting = true;
         }
         let mut accepted = 0;

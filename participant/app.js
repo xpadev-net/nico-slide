@@ -1,5 +1,5 @@
 const $ = (id) => document.getElementById(id);
-const session = location.pathname.match(/^\/s\/([a-f0-9]{32})\/?$/)?.[1];
+const session = location.pathname.match(/^\/s\/([A-Za-z0-9_-]{1,64})\/?$/)?.[1];
 const base = `/api/sessions/${session}`;
 let color = "white",
   accepting = false,

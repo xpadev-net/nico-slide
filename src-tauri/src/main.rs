@@ -15,6 +15,7 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 #[serde(default)]
 struct Settings {
     server_url: String,
+    session_id: String,
     local: bool,
     port: u16,
     monitor: String,
@@ -28,6 +29,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             server_url: "https://nico-slide.xpa.dev".into(),
+            session_id: String::new(),
             local: false,
             port: 3000,
             monitor: String::new(),
@@ -177,6 +179,9 @@ fn clear_comments(app: tauri::AppHandle) -> Result<(), String> {
 }
 #[tauri::command]
 fn save_settings(app: tauri::AppHandle, settings: Settings) -> Result<(), String> {
+    if !settings.session_id.is_empty() {
+        nico_server::validate_session_id(&settings.session_id)?;
+    }
     if !(0.5..=2.0).contains(&settings.scale)
         || !(0.2..=1.0).contains(&settings.opacity)
         || settings.port == 0
@@ -321,21 +326,35 @@ async fn connect_server_inner(app: tauri::AppHandle) -> Result<(), String> {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
-    let response = client
-        .post(format!("{base}/api/sessions"))
+    let mut request = client.post(format!("{base}/api/sessions"));
+    if !settings.session_id.is_empty() {
+        request = request.json(&serde_json::json!({"id": settings.session_id}));
+    }
+    let response = request
         .send()
         .await
         .map_err(|_| "サーバーに接続できません。URLと公開状態を確認してください。")?;
     if !response.status().is_success() {
+        let status = response.status();
+        if let Ok(body) = response.json::<serde_json::Value>().await {
+            if let Some(message) = body.get("error").and_then(|v| v.as_str()) {
+                return Err(format!("{message} (HTTP {status})"));
+            }
+        }
         return Err(format!(
             "セッションを作成できませんでした (HTTP {})",
-            response.status()
+            status
         ));
     }
     let session: SessionInfo = response
         .json()
         .await
         .map_err(|_| "サーバーの応答が正しくありません。")?;
+    if !settings.session_id.is_empty() && session.id != settings.session_id {
+        return Err(
+            "サーバーがセッションID指定に対応していません。サーバーを更新してください。".into(),
+        );
+    }
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
     url.set_scheme(scheme)
         .map_err(|_| "URLが正しくありません。")?;

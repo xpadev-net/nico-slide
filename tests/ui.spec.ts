@@ -1,4 +1,8 @@
 import { test, expect } from "@playwright/test";
+import { createRequire } from "node:module";
+const NativeWebSocket = createRequire(import.meta.url)(
+  "../node_modules/playwright-core/lib/utilsBundle.js",
+).ws;
 
 test("mobile participant page is simple, rejects a closed session and handles Unicode", async ({
   page,
@@ -200,4 +204,154 @@ test("minimal management controls and QR visibility setting", async ({
   await page.getByRole("button", { name: "受付を開始" }).click();
   await expect(page.getByRole("button", { name: "受付を停止" })).toBeVisible();
   await page.screenshot({ path: "artifacts/manager.png", fullPage: true });
+});
+
+test("management saves a custom session ID and can return to automatic IDs", async ({
+  page,
+}) => {
+  await page.goto("/tests/harness.html");
+  await page.getByText("接続設定", { exact: true }).click();
+  const id = page.getByRole("textbox", { name: "セッションID（任意）" });
+  await expect(id).toHaveValue("");
+  await id.fill(" conference-2026 ");
+  await page.getByRole("button", { name: "新しいセッションを作成" }).click();
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as any).fixture.settings.session_id),
+    )
+    .toBe("conference-2026");
+  await id.fill("");
+  await page.getByRole("button", { name: "新しいセッションを作成" }).click();
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as any).fixture.settings.session_id),
+    )
+    .toBe("");
+});
+
+test("overlay keeps rendering when animation frames are suspended", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    window.requestAnimationFrame = () => 1;
+  });
+  await page.goto("/tests/harness.html?overlay");
+  await expect(page.getByAltText("コメント投稿用QRコード")).toBeVisible();
+  await page.evaluate(() =>
+    (window as any).emitFixture("comment", {
+      id: "paused-frame-test",
+      text: "テストコメントです 🎉",
+      color: "white",
+      size: "medium",
+      position: "flow",
+    }),
+  );
+  await expect
+    .poll(
+      () =>
+        page.locator("canvas").evaluate((c) => {
+          const canvas = c as HTMLCanvasElement;
+          return canvas
+            .getContext("2d")!
+            .getImageData(0, 0, canvas.width, canvas.height)
+            .data.some((v, i) => i % 4 === 3 && v > 0);
+        }),
+      { timeout: 2000 },
+    )
+    .toBe(true);
+});
+
+test("hidden comments are discarded instead of replayed after showing", async ({
+  page,
+}) => {
+  await page.goto("/tests/harness.html?overlay");
+  await expect(page.getByAltText("コメント投稿用QRコード")).toBeVisible();
+  await page.evaluate(async () => {
+    (window as any).fixture.visible = false;
+    await (window as any).emitFixture("state", (window as any).fixture);
+  });
+  await page.waitForTimeout(50);
+  await page.evaluate(async () => {
+    await (window as any).emitFixture("comment", {
+      id: "hidden",
+      text: "表示しないコメント",
+      color: "white",
+      size: "big",
+      position: "top",
+    });
+    (window as any).fixture.visible = true;
+    await (window as any).emitFixture("state", (window as any).fixture);
+  });
+  await page.waitForTimeout(250);
+  expect(
+    await page.locator("canvas").evaluate((c) => {
+      const canvas = c as HTMLCanvasElement;
+      return canvas
+        .getContext("2d")!
+        .getImageData(0, 0, canvas.width, canvas.height)
+        .data.some((v, i) => i % 4 === 3 && v > 0);
+    }),
+  ).toBe(false);
+});
+
+test("participant posts from a custom session URL to connected presenters", async ({
+  page,
+  request,
+}) => {
+  const response = await request.post("http://127.0.0.1:3000/api/sessions", {
+    data: { id: "Conference-2026_" + Date.now() },
+  });
+  expect(response.status()).toBe(201);
+  const session = await response.json();
+  const ws = new NativeWebSocket(
+    `ws://127.0.0.1:3000/api/sessions/${session.id}/presenter`,
+    { headers: { Authorization: `Bearer ${session.token}` } },
+  );
+  try {
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", resolve);
+      ws.once("error", reject);
+    });
+    await new Promise<void>((resolve) => {
+      ws.on("message", (raw) => {
+        const event = JSON.parse(String(raw));
+        if (event.type === "status" && event.accepting) resolve();
+      });
+      ws.send(JSON.stringify({ type: "set_accepting", accepting: true }));
+    });
+    await page.goto(session.participant_url);
+    await expect(page.locator("#status")).toHaveText("● コメント受付中");
+    const received = new Promise<any>((resolve) => {
+      ws.on("message", (raw) => {
+        const event = JSON.parse(String(raw));
+        if (event.type === "comment") resolve(event.comment);
+      });
+    });
+    await page.locator("#text").fill("共有プレゼンに参加 🎉");
+    await page.getByRole("button", { name: "送信", exact: true }).click();
+    await expect(page.getByRole("status")).toHaveText("送信しました！");
+    expect((await received).text).toBe("共有プレゼンに参加 🎉");
+  } finally {
+    ws.close();
+  }
+});
+
+test("clearing a Retina canvas does not accumulate drawing scale", async ({
+  page,
+}) => {
+  await page.goto("/?overlay");
+  const result = await page.evaluate(async () => {
+    const { LiveRenderer } = await import("/src/renderer.ts");
+    const canvas = document.querySelector("canvas")!;
+    canvas.width = 2880;
+    canvas.height = 1800;
+    const renderer = new LiveRenderer(canvas, 1);
+    const context = canvas.getContext("2d")!;
+    const initial = context.getTransform();
+    for (let i = 0; i < 20; i++) renderer.clear();
+    const after = context.getTransform();
+    renderer.destroy();
+    return { initial: [initial.a, initial.d], after: [after.a, after.d] };
+  });
+  expect(result.after).toEqual(result.initial);
 });

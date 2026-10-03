@@ -1,5 +1,6 @@
 export interface Settings {
   server_url: string;
+  session_id: string;
   local: boolean;
   port: number;
   monitor: string;

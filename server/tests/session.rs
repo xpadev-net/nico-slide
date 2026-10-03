@@ -234,3 +234,253 @@ async fn malformed_input_is_client_error_and_tokens_are_not_public() {
     );
     job.abort();
 }
+
+#[tokio::test]
+async fn custom_id_is_used_in_urls_and_keeps_token_authentication() {
+    let (base, job) = fixture().await;
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{base}/api/sessions"))
+        .json(&serde_json::json!({"id":"Conference-2026_01"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201);
+    let session: SessionInfo = response.json().await.unwrap();
+    assert_eq!(session.id, "Conference-2026_01");
+    assert_eq!(
+        session.participant_url,
+        format!("{base}/s/Conference-2026_01")
+    );
+    assert!(!session.participant_url.contains(&session.token));
+    let wrong = tokio_tungstenite::connect_async(ws_request(&base, &session, "wrong")).await;
+    assert!(
+        matches!(wrong, Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 401)
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_request(&base, &session, &session.token))
+        .await
+        .unwrap();
+    ws.next().await.unwrap().unwrap();
+    assert_eq!(
+        client
+            .post(format!("{base}/api/sessions/{}/comments", session.id))
+            .json(&comment())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    ws.send(Message::Text(
+        r#"{"type":"set_accepting","accepting":true}"#.into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        if let Message::Text(t) = ws.next().await.unwrap().unwrap() {
+            if t.contains("\"accepting\":true") {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        client
+            .post(format!("{base}/api/sessions/{}/comments", session.id))
+            .json(&comment())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        202
+    );
+    loop {
+        if let Message::Text(t) = ws.next().await.unwrap().unwrap() {
+            if t.contains("\"type\":\"comment\"") {
+                break;
+            }
+        }
+    }
+    job.abort();
+}
+
+async fn next_event(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> serde_json::Value {
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Message::Text(text) = message {
+            return serde_json::from_str(&text).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn shared_ids_broadcast_comments_and_controls_and_survive_one_disconnect() {
+    let (base, job) = fixture().await;
+    let client = reqwest::Client::new();
+    let request = || {
+        client
+            .post(format!("{base}/api/sessions"))
+            .json(&serde_json::json!({"id":"same-id"}))
+            .send()
+    };
+    let (a, b) = tokio::join!(request(), request());
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.status(), 201);
+    assert_eq!(b.status(), 201);
+    let a: SessionInfo = a.json().await.unwrap();
+    let b: SessionInfo = b.json().await.unwrap();
+    assert_eq!(a.id, b.id);
+    assert_ne!(a.token, b.token);
+    assert_eq!(a.participant_url, b.participant_url);
+    let (mut wa, _) = tokio_tungstenite::connect_async(ws_request(&base, &a, &a.token))
+        .await
+        .unwrap();
+    let (mut wb, _) = tokio_tungstenite::connect_async(ws_request(&base, &b, &b.token))
+        .await
+        .unwrap();
+    assert_eq!(next_event(&mut wa).await["accepting"], false);
+    assert_eq!(next_event(&mut wb).await["accepting"], false);
+    wa.send(Message::Text(
+        r#"{"type":"set_accepting","accepting":true}"#.into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(next_event(&mut wa).await["accepting"], true);
+    assert_eq!(next_event(&mut wb).await["accepting"], true);
+    let response = client
+        .post(format!("{base}/api/sessions/{}/comments", a.id))
+        .json(&comment())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    let ea = next_event(&mut wa).await;
+    let eb = next_event(&mut wb).await;
+    assert_eq!(ea["type"], "comment");
+    assert_eq!(ea, eb);
+    // A new presenter joins the current accepting state without stopping the others.
+    let c: SessionInfo = request().await.unwrap().json().await.unwrap();
+    let (mut wc, _) = tokio_tungstenite::connect_async(ws_request(&base, &c, &c.token))
+        .await
+        .unwrap();
+    assert_eq!(next_event(&mut wc).await["accepting"], true);
+    wa.close(None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let status: serde_json::Value = client
+        .get(format!("{base}/api/sessions/{}/status", a.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["accepting"], true);
+    assert_eq!(
+        client
+            .post(format!("{base}/api/sessions/{}/comments", a.id))
+            .json(&comment())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        202
+    );
+    assert_eq!(next_event(&mut wb).await, next_event(&mut wc).await);
+    wb.send(Message::Text(
+        r#"{"type":"set_accepting","accepting":false}"#.into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(next_event(&mut wb).await["accepting"], false);
+    assert_eq!(next_event(&mut wc).await["accepting"], false);
+    assert_eq!(
+        client
+            .post(format!("{base}/api/sessions/{}/comments", a.id))
+            .json(&comment())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    // The first presenter's private token remains usable for reconnection.
+    let (mut wa, _) = tokio_tungstenite::connect_async(ws_request(&base, &a, &a.token))
+        .await
+        .unwrap();
+    assert_eq!(next_event(&mut wa).await["accepting"], false);
+    job.abort();
+}
+
+#[tokio::test]
+async fn session_creation_validates_ids_and_preserves_automatic_creation() {
+    let (base, job) = fixture().await;
+    let client = reqwest::Client::new();
+    let endpoint = format!("{base}/api/sessions");
+    for id in [
+        "日本語".to_string(),
+        "../other".into(),
+        "has space".into(),
+        "a?b".into(),
+        "a#b".into(),
+        "a".repeat(65),
+    ] {
+        assert_eq!(
+            client
+                .post(&endpoint)
+                .json(&serde_json::json!({"id":id}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
+    for body in [r#"{"id":1}"#, r#"{"unknown":"x"}"#, "not json"] {
+        assert_eq!(
+            client
+                .post(&endpoint)
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
+    assert_eq!(
+        client
+            .post(&endpoint)
+            .body("x".repeat(5000))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        413
+    );
+    for body in [
+        serde_json::json!({}),
+        serde_json::json!({"id":""}),
+        serde_json::json!({"id":null}),
+    ] {
+        let response = client.post(&endpoint).json(&body).send().await.unwrap();
+        assert_eq!(response.status(), 201);
+        let s: SessionInfo = response.json().await.unwrap();
+        assert_eq!(s.id.len(), 32);
+    }
+    let response = client
+        .post(&endpoint)
+        .json(&serde_json::json!({"id":"a".repeat(64)}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201);
+    job.abort();
+}
