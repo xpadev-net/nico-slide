@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import { mockIPC } from "/node_modules/@tauri-apps/api/mocks.js";
+      import { emit } from "/node_modules/@tauri-apps/api/event.js";
+      window.isTauri = true;
+      window.fixture = {
+        settings: {
+          server_url: "https://nico-slide.xpa.dev",
+          local: false,
+          port: 3000,
+          monitor: "display",
+          scale: 1,
+          opacity: 1,
+          qr_visible: true,
+          qr_corner: "bottom-right",
+          display_mode: "comments",
+        },
+        connection: {
+          connected: true,
+          accepting: false,
+          participant_url:
+            "https://nico-slide.xpa.dev/s/0123456789abcdef0123456789abcdef",
+          message: "接続済み",
+        },
+        visible: true,
+      };
+      mockIPC(
+        async (cmd, args) => {
+          if (cmd === "snapshot") return structuredClone(window.fixture);
+          if (cmd === "monitors")
+            return [
+              {
+                id: "display",
+                name: "画面1",
+                width: 1920,
+                height: 1080,
+                scale: 1,
+              },
+            ];
+          if (cmd === "save_settings") window.fixture.settings = args.settings;
+          if (cmd === "set_visible") window.fixture.visible = args.enabled;
+          if (cmd === "set_accepting")
+            window.fixture.connection.accepting = args.accepting;
+          await emit("state", structuredClone(window.fixture));
+        },
+        { shouldMockEvents: true },
+      );
+      window.updateFixture = async (patch) => {
+        Object.assign(window.fixture.settings, patch);
+        await emit("state", structuredClone(window.fixture));
+      };
+      await import("/src/main.tsx");
+    </script>
+  </body>
+</html>

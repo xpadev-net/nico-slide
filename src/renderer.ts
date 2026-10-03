@@ -1,0 +1,108 @@
+import NiconiComments, {
+  type FormattedCommentInput,
+} from "@xpadev-net/niconicomments";
+import type { Comment } from "./types";
+export function formatComment(
+  comment: Comment,
+  id: number,
+  timeMs: number,
+): FormattedCommentInput {
+  return {
+    id,
+    vpos: Math.floor(timeMs / 10),
+    content: comment.text,
+    date: 0,
+    owner: false,
+    premium: true,
+    mail: [
+      comment.color,
+      comment.size,
+      comment.position === "top"
+        ? "ue"
+        : comment.position === "bottom"
+          ? "shita"
+          : "naka",
+    ],
+    user_id: 0,
+  };
+}
+// Rotate timelines and image caches so a long presentation has bounded memory.
+export class LiveRenderer {
+  private renderer: NiconiComments;
+  private epoch = performance.now();
+  private rotatedAt = this.epoch;
+  private recent: { at: number; comment: Comment; id: number }[] = [];
+  private sequence = 0;
+  private frame = 0;
+  private disposed = false;
+  constructor(
+    private canvas: HTMLCanvasElement,
+    private scale: number,
+  ) {
+    this.renderer = this.create([]);
+  }
+  private create(data: FormattedCommentInput[]) {
+    // An explicit 2D renderer can be destroyed/recreated on this canvas without
+    // WebGL context loss; this is required by bounded-lifetime timeline rotation.
+    const surface = new NiconiComments.internal.renderer.CanvasRenderer(
+      this.canvas,
+    );
+    return new NiconiComments(surface, data, {
+      format: "formatted",
+      mode: "html5",
+      scale: this.scale,
+    });
+  }
+  add(comment: Comment) {
+    if (this.disposed) return;
+    const now = performance.now();
+    this.recent = this.recent.filter((c) => now - c.at < 10000);
+    if (this.recent.length >= 200) return;
+    const id = ++this.sequence;
+    this.recent.push({ at: now, comment, id });
+    this.renderer.addComments(formatComment(comment, id, now - this.epoch));
+    if (!this.frame) this.frame = requestAnimationFrame(this.draw);
+  }
+  private draw = () => {
+    this.frame = 0;
+    const now = performance.now();
+    this.recent = this.recent.filter((c) => now - c.at < 10000);
+    if (this.recent.length === 0) {
+      this.clear();
+      return;
+    }
+    if (now - this.rotatedAt > 60000) {
+      this.renderer.destroy();
+      this.epoch = now - 10000;
+      this.rotatedAt = now;
+      this.renderer = this.create(
+        this.recent.map((c) =>
+          formatComment(c.comment, c.id, c.at - this.epoch),
+        ),
+      );
+    }
+    this.renderer.drawCanvas(Math.floor((now - this.epoch) / 10));
+    this.frame = requestAnimationFrame(this.draw);
+  };
+  clear() {
+    if (this.disposed) return;
+    cancelAnimationFrame(this.frame);
+    this.frame = 0;
+    this.recent = [];
+    this.renderer.destroy();
+    this.epoch = this.rotatedAt = performance.now();
+    this.canvas
+      .getContext("2d")
+      ?.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    this.renderer = this.create([]);
+  }
+  destroy() {
+    this.disposed = true;
+    cancelAnimationFrame(this.frame);
+    this.renderer.destroy();
+    this.recent = [];
+    this.canvas
+      .getContext("2d")
+      ?.clearRect(0, 0, this.canvas.width, this.canvas.height);
+  }
+}

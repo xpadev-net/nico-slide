@@ -1,0 +1,139 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: #fafafa;
+  color: #222;
+  font:
+    15px/1.6 system-ui,
+    sans-serif;
+}
+main {
+  max-width: 480px;
+  margin: 0 auto;
+  padding: 32px 20px;
+}
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 24px;
+}
+h1 {
+  font-size: 18px;
+  margin: 0;
+}
+#status {
+  font-size: 12px;
+  color: #666;
+}
+label,
+legend {
+  font-size: 13px;
+}
+#counter {
+  float: right;
+  color: #777;
+}
+textarea {
+  width: 100%;
+  resize: vertical;
+  border: 1px solid #ccc;
+  border-radius: 6px;
+  background: #fff;
+  font:
+    16px/1.6 system-ui,
+    sans-serif;
+  padding: 12px;
+  margin: 8px 0 20px;
+  min-height: 120px;
+}
+fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0 0 20px;
+}
+.colors {
+  display: flex;
+  gap: 12px;
+  margin-top: 12px;
+}
+.swatch {
+  width: 26px;
+  height: 26px;
+  border: 1px solid #bbb;
+  border-radius: 50%;
+  cursor: pointer;
+  padding: 0;
+}
+.swatch[aria-pressed="true"] {
+  outline: 2px solid #333;
+  outline-offset: 3px;
+}
+.swatch[data-color="white"] {
+  background: white;
+}
+.swatch[data-color="red"] {
+  background: #ff5c60;
+}
+.swatch[data-color="pink"] {
+  background: #f58bbb;
+}
+.swatch[data-color="orange"] {
+  background: #f9ab49;
+}
+.swatch[data-color="yellow"] {
+  background: #eddb55;
+}
+.swatch[data-color="green"] {
+  background: #65bc72;
+}
+.swatch[data-color="cyan"] {
+  background: #65c6d1;
+}
+.swatch[data-color="purple"] {
+  background: #af89df;
+}
+.options {
+  display: flex;
+  gap: 16px;
+}
+.options label {
+  flex: 1;
+}
+select {
+  display: block;
+  width: 100%;
+  background: #fff;
+  border: 1px solid #ccc;
+  border-radius: 6px;
+  padding: 10px;
+  margin: 8px 0 22px;
+  color: #222;
+  font-size: 14px;
+}
+#send {
+  width: 100%;
+  padding: 12px;
+  border: 0;
+  border-radius: 6px;
+  background: #222;
+  color: #fff;
+  font-size: 15px;
+  cursor: pointer;
+}
+#send:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+#message {
+  font-size: 13px;
+  min-height: 22px;
+}
+button:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid #555;
+  outline-offset: 3px;
+}

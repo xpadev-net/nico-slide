@@ -1,0 +1,123 @@
+# プレゼン用コメント表示
+
+Tauri 2 + React + `@xpadev-net/niconicomments@0.4.1`。Windows / macOSの選択した画面にコメントを重ねます。クリック・スクロール・キー入力を背後のアプリに通します。
+
+## 使い方
+
+1. デスクトップアプリを起動。サーバーで新しいセッションを作り、専用の参加URLとQRコードを発行します。
+2. 「表示先」で投影用画面を選び、「参加案内を全画面表示」で参加者にQRを案内します。
+3. 「受付を開始」を押し、「コメント表示」に切り替えます。プレゼンの上にコメントと小さいQRが表示されます。
+4. QRは管理画面でオン／オフでき、四隅から位置を選べます。QRオフは参加案内画面にも適用します。
+5. 「非表示」で投影への重ね表示を止め、「コメントを消去」で表示中のコメントを消します。
+
+参加者はインストールやログイン不要です。本文1〜100文字（Unicodeコードポイント、改行不可）、8色・3サイズ・流れる／上下固定を選べます。本文はHTMLとして実行しません。
+
+管理画面を閉じても常駐します。トレイ／メニューバーから管理画面の再表示・表示切替・終了ができます。表示開始やコメント受信ではフォーカスを移しません。
+
+表示切替は **Ctrl+Shift+Space**（macOS: **⌘+Shift+Space**）でも行えます。1画面で参加案内が管理画面を覆った場合にも使えます。トレイから管理画面を開くと、参加案内を一旦非表示にします。ほかのアプリとのキー競合で登録に失敗した場合は管理画面にその旨を表示します。
+
+## 開発・ビルド
+
+Node.js 24、Rust stable、各OSのTauri前提ツールが必要です。WindowsはVisual Studio C++ Build ToolsとWebView2、macOSはXcode Command Line Toolsを利用します。
+
+```sh
+git clone https://github.com/xpadev-net/nico-slide.git
+cd nico-slide
+npm ci
+npm run tauri dev
+
+npm run tauri build
+```
+
+リポジトリはprivateです。アクセス権のあるGitHubアカウントでcloneしてください。macOSでは先に `xcode-select --install` でCommand Line Toolsを用意し、Node.js 24とRust stableをインストールします。
+
+### macOSでの初回確認
+
+公開サーバーの反映前は「接続設定」で「このPCでサーバーを起動」をオンにし、サーバーURLを `http://localhost:3000` にして新しいセッションを作成してください。スマホから試す場合はURLを `http://MacのLANアドレス:3000` に変更し、同じネットワークから接続します。
+
+表示先を選んで「コメント表示」と「テスト投稿」を試し、次にKeynoteなどを全画面にして表示を確認します。文字とQRの上のクリック・スクロール、矢印キー・Spaceでのスライド送り、⌘+Shift+Spaceでの表示切替を確認してください。参加案内の全画面表示とQRのオン／オフも確認対象です。
+
+サーバー単独起動:
+
+```sh
+cargo run -p nico-server
+```
+
+`PORT`（既定3000）と `NICO_PUBLIC_URL`（既定 `http://localhost:3000`、PORTに追従）を環境変数で設定します。サーバーは `0.0.0.0` にbindし、投稿画面のHTML/JS/CSSはバイナリに組み込まれています。
+
+管理画面の「接続設定」でサーバーURLを変更できます。「このPCでサーバーを起動」では同じRustサーバーを内蔵起動します。この場合、URL欄は参加用URLの公開オリジンです。LAN利用なら `http://PCのLANアドレス:3000`、トンネル利用ならそのHTTPSオリジンを入力してください。空欄のlocalhost URLは同じPCでの確認用です。
+
+ポート競合は画面に表示され、変更後に再接続できます。設定はOSのアプリ設定フォルダーの `net.xpadev.nico-slide/settings.json` に保存します。管理トークンとコメント履歴はディスクに保存しません。
+
+## サーバーAPI
+
+| メソッド・パス | 機能 |
+|---|---|
+| `POST /api/sessions` | セッション発行。`id`, `token`, `participant_url` を返す |
+| `GET /s/{id}` | 参加者の投稿画面 |
+| `GET /api/sessions/{id}/status` | `connected`, `accepting` |
+| `POST /api/sessions/{id}/comments` | `{text,color,size,position}` を受理。202と`{id,accepted:true}` |
+| `GET /api/sessions/{id}/presenter` | WebSocket。`Authorization: Bearer {token}` 必須 |
+| `GET /health` | ヘルスチェック |
+
+WebSocketは1セッションにつき表示アプリ1台だけ接続できます。管理操作は `{"type":"set_accepting","accepting":true}`、応答は `{"type":"status","connected":true,"accepting":true}`、コメントは `{"type":"comment","comment":{"id":"…","text":"…","color":"white","size":"medium","position":"flow"}}` です。tokenは参加URL・QR・公開statusに含めません。
+
+受付停止は **409 Conflict**、不正入力は400、本文リクエスト上限4KiB超過は413、混雑時は429です。セッションが存在しない／期限切れなら404、認証不備は401、別の表示アプリが接続中なら409です。サーバー容量不足は503です。
+
+- 接続断から30分でセッション失効。接続中は維持します。再起動すると全セッションが終了します。
+- アプリは同じセッションへ自動再接続します。復帰後は管理画面から受付を再開します。失効した場合は新規セッションを作成します。
+- 初期値: 最大100セッション、全体で毎分20回のセッション作成、各セッション毎秒20件の投稿、送信キュー128件。大量投稿は429で返し、ブラウザーは本文を保持します。
+- 非表示中・参加案内表示中・切断中のコメントを後から再生しません。
+- 描画データは10秒分・最大200件を保持し、60秒ごとに描画エンジンを再作成します。履歴や画像キャッシュが発表時間に比例して増えない設計です。
+- HTTPの202は受付完了を意味します。接続断や画面非表示などによって実際には投影されない場合があります。
+
+## osk-cluster / Cloudflare Tunnel
+
+対応するIaCは `C:/Users/xpadev/IdeaProjects/infra` にあります。
+
+- `k8s/nico-slide/`: Namespace、Deployment、ClusterIP Service、NetworkPolicy。
+- `k8s/argocd/apps/osk/nico-slide.yml`: 既存osk Argo CDに追加。
+- `terraform/cloudflare/osk.tf`: `nico-slide.xpa.dev` → `http://nico-slide.nico-slide.svc.cluster.local:3000`。
+
+既存のcloudflaredを利用します。新しいトンネルやIngress controllerは不要です。NetworkPolicyはcloudflared namespaceの `app: cloudflared` からだけ3000/TCPへの接続を許可します。サーバーから外への通信は不要です。Cloudflare側でAPIやHTMLのキャッシュを強制しないでください。
+
+サーバーはメモリ内セッションを使うため **replicas: 1 / Recreate** です。更新は発表中を避けてください。水平スケールには共有セッション・配信基盤の追加が必要です。
+
+配置順序:
+
+1. このソースをGitHubリポジトリに配置し、`v0.1.0`タグから `container.yml` で `ghcr.io/xpadev-net/nico-slide-server:0.1.0` をビルド・公開。イメージはクラスタからpull可能にしてください。privateの場合は既存の運用に沿ってpull secretを追加します。
+2. infraの変更をレビュー・マージし、Argo CDで `nico-slide` がHealthyになることを確認します。
+3. Cloudflare用Terraformのplanで対象ホスト追加を確認し、既存のCI経由で適用します。
+4. 公開URLの `/health`、セッション作成、WebSocket接続、スマホからの投稿を確認します。
+
+IaCはローカルでKustomizeの展開確認済みですが、実クラスタへの反映・コンテナ公開・Terraform applyは未実施です。
+
+## 検証
+
+```sh
+npm test
+npm run build
+cargo test -p nico-server
+cargo check -p nico-slide
+npx playwright install chromium
+npm run test:e2e
+```
+
+HTTP/WebSocket結合テストでセッション分離、認証、再接続、受付停止、100件同時投稿、入力検証、通常投稿の1秒以内の配信を検証します。ブラウザーテストはスマホUI、実際のniconicomments描画・消去、QRの位置・オンオフ・参加案内、管理画面の操作を対象にします。ブラウザーテストのTauri IPCはモックであり、ネイティブの操作透過の証明ではありません。
+
+Windows実機では起動・内蔵サーバーのセッション発行・QR表示・透過オーバーレイ・全画面案内・背後の管理ボタンへのクリック到達を確認しました。サーバーの60秒連続試験は600件送信／600件受信で成功しています。描画エンジンは仮想時計で1時間分を進め、保持データに上限があることと再描画可能なことを確認しました（実時間の1時間試験とは別です）。
+
+最終リリースビルドも起動・自動セッション作成まで確認しています。内蔵サーバーのWindowsファイアウォール確認画面で操作確認を中断したため、最終版のグローバルショートカットの実機検証は未完了です。OSの許可設定は変更していません。ローカル検証終了後は接続設定をクラスタ用URLに戻しています。
+
+サーバーの実時間連続試験は `cargo test -p nico-server --test soak -- --ignored --nocapture` で実行できます。既定は1時間、`NICO_SOAK_SECONDS` で短縮できます。
+
+GitHub ActionsでWindows/macOSのビルド、LinuxサーバーテストとDockerビルドを行います。実行結果はリポジトリのActionsタブで確認できます。CIのビルド成功と実機での透過表示・操作確認は別です。
+
+実機受け入れチェック:
+
+- Windows PowerPoint・ブラウザー、macOS Keynote・PowerPoint・ブラウザーの全画面スライドへの重ね表示。
+- 文字とQRの上でもクリック・スクロールが通り、矢印・Space・プレゼンリモコンでスライド送りができること。
+- モニターの解像度・拡大率変更と切断、トレイからの復帰。
+- 100人相当の参加端末、1時間連続運転時のCPU・メモリ・描画遅延。
+
+macOS実機、PowerPoint/Keynote、プレゼンリモコン、モニター抜き差し、1時間の実時間連続試験は未検証です。macOSは透過にprivate API設定を使用するため、Mac App Store経由ではなく直接配布を想定しています。署名・公証の認証情報は含みません。

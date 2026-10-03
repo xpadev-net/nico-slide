@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>コメントを送る</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>コメントを送る</h1>
+        <span id="status">接続中</span>
+      </header>
+      <form id="comment-form">
+        <label for="text">コメント <span id="counter">0 / 100</span></label
+        ><textarea
+          id="text"
+          rows="3"
+          placeholder="ここにコメントを入力…"
+          required
+        ></textarea>
+        <fieldset>
+          <legend>カラー</legend>
+          <div class="colors" id="colors"></div>
+        </fieldset>
+        <div class="options">
+          <label
+            >サイズ<select id="size">
+              <option value="small">小さめ</option>
+              <option value="medium" selected>ふつう</option>
+              <option value="big">大きめ</option>
+            </select></label
+          ><label
+            >表示位置<select id="position">
+              <option value="flow">右から左へ →</option>
+              <option value="top">上に固定</option>
+              <option value="bottom">下に固定</option>
+            </select></label
+          >
+        </div>
+        <button id="send" type="submit" disabled>送信</button>
+        <p id="message" role="status" aria-live="polite"></p>
+      </form>
+    </main>
+  </body>
+</html>

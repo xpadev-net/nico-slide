@@ -1,0 +1,182 @@
+import { test, expect } from "@playwright/test";
+
+test("mobile participant page is simple, rejects a closed session and handles Unicode", async ({
+  page,
+  request,
+}) => {
+  const response = await request.post("http://127.0.0.1:3000/api/sessions");
+  const session = await response.json();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(session.participant_url);
+  await expect(page.getByRole("heading")).toHaveText("コメントを送る");
+  await expect(page.getByText("NICO SLIDE")).toHaveCount(0);
+  await expect(page.locator("#status")).toHaveText("受付待ち");
+  await page.locator("#text").fill("🎉".repeat(100));
+  await expect(page.locator("#counter")).toHaveText("100 / 100");
+  await expect(
+    page.getByRole("button", { name: "送信", exact: true }),
+  ).toBeDisabled();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  ).toBe(true);
+  await page.screenshot({ path: "artifacts/participant.png", fullPage: true });
+});
+
+test("overlay renders real niconicomments and clears", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.goto("/?overlay");
+  await page.evaluate(async () => {
+    const { LiveRenderer } = await import("/src/renderer.ts");
+    const canvas = document.querySelector("canvas")!;
+    const renderer = new LiveRenderer(canvas, 1);
+    (window as any).testRenderer = renderer;
+    renderer.add({
+      id: "test",
+      text: "発表おつかれさまです！🎉",
+      color: "white",
+      size: "big",
+      position: "top",
+    });
+  });
+  await expect
+    .poll(() =>
+      page
+        .locator("canvas")
+        .evaluate((c) =>
+          Array.from(
+            (c as HTMLCanvasElement)
+              .getContext("2d")!
+              .getImageData(0, 0, 1920, 1080).data,
+          ).some((v, i) => i % 4 === 3 && v > 0),
+        ),
+    )
+    .toBe(true);
+  await page.screenshot({ path: "artifacts/comment-overlay.png" });
+  await page.evaluate(() => (window as any).testRenderer.clear());
+  expect(
+    await page
+      .locator("canvas")
+      .evaluate((c) =>
+        Array.from(
+          (c as HTMLCanvasElement)
+            .getContext("2d")!
+            .getImageData(0, 0, 1920, 1080).data,
+        ).some((v, i) => i % 4 === 3 && v > 0),
+      ),
+  ).toBe(false);
+  // Native window routing is tested separately; this checks the real canvas renderer.
+  expect(errors.filter((e) => !e.includes("__TAURI_INTERNALS__"))).toEqual([]);
+});
+
+test("renderer survives one simulated hour with bounded retained comments", async ({
+  page,
+}) => {
+  test.setTimeout(60000);
+  await page.goto("/?overlay");
+  const result = await page.evaluate(async () => {
+    const { LiveRenderer } = await import("/src/renderer.ts");
+    let time = performance.now();
+    Object.defineProperty(performance, "now", {
+      configurable: true,
+      value: () => time,
+    });
+    // Drive frames explicitly: simulate lifetime/rotation, not wall-clock performance.
+    window.requestAnimationFrame = () => 1;
+    window.cancelAnimationFrame = () => {};
+    const renderer = new LiveRenderer(document.querySelector("canvas")!, 1);
+    let peakRetained = 0,
+      peakTimeline = 0;
+    for (let second = 0; second < 3600; second++) {
+      time += 1000;
+      renderer.add({
+        id: String(second),
+        text: `テスト ${second} 🎉`,
+        color: "white",
+        size: "medium",
+        position: "flow",
+      });
+      (renderer as any).draw();
+      peakRetained = Math.max(peakRetained, (renderer as any).recent.length);
+      peakTimeline = Math.max(
+        peakTimeline,
+        (renderer as any).renderer.comments.length,
+      );
+    }
+    renderer.clear();
+    renderer.add({
+      id: "last",
+      text: "終了後も描画できます",
+      color: "cyan",
+      size: "big",
+      position: "top",
+    });
+    (renderer as any).draw();
+    const pixels = document
+      .querySelector("canvas")!
+      .getContext("2d")!
+      .getImageData(0, 0, 1920, 1080).data;
+    const visible = pixels.some((v, i) => i % 4 === 3 && v > 0);
+    renderer.destroy();
+    return { peakRetained, peakTimeline, visible };
+  });
+  expect(result.peakRetained).toBeLessThanOrEqual(10);
+  expect(result.peakTimeline).toBeLessThanOrEqual(71);
+  expect(result.visible).toBe(true);
+});
+
+test("QR corner, full-screen invitation and QR off switch", async ({
+  page,
+}) => {
+  await page.goto("/tests/harness.html?overlay");
+  await expect(page.locator(".corner-qr.bottom-right img")).toBeVisible();
+  await page.evaluate(() =>
+    (window as any).updateFixture({ display_mode: "join" }),
+  );
+  await expect(
+    page.getByRole("heading", { name: "コメントはこちらから" }),
+  ).toBeVisible();
+  await expect(page.locator(".join-content img")).toBeVisible();
+  await page.screenshot({ path: "artifacts/join-screen.png" });
+  await page.evaluate(() =>
+    (window as any).updateFixture({ qr_visible: false }),
+  );
+  await expect(page.locator(".join-content img")).toHaveCount(0);
+  await expect(
+    page.getByText("こちらのURLからコメントを送れます"),
+  ).toBeVisible();
+  await page.evaluate(() =>
+    (window as any).updateFixture({
+      qr_visible: true,
+      display_mode: "comments",
+      qr_corner: "top-left",
+    }),
+  );
+  await expect(page.locator(".corner-qr.top-left img")).toBeVisible();
+});
+
+test("minimal management controls and QR visibility setting", async ({
+  page,
+}) => {
+  await page.goto("/tests/harness.html");
+  await expect(page.getByText("接続済み", { exact: true })).toBeVisible();
+  await page
+    .getByRole("checkbox", { name: "投影画面にQRコードを表示" })
+    .uncheck();
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as any).fixture.settings.qr_visible),
+    )
+    .toBe(false);
+  await page.getByRole("button", { name: "参加案内を全画面表示" }).click();
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as any).fixture.settings.display_mode),
+    )
+    .toBe("join");
+  await page.getByRole("button", { name: "受付を開始" }).click();
+  await expect(page.getByRole("button", { name: "受付を停止" })).toBeVisible();
+  await page.screenshot({ path: "artifacts/manager.png", fullPage: true });
+});
