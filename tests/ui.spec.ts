@@ -1,4 +1,8 @@
 import { test, expect } from "@playwright/test";
+import { createRequire } from "node:module";
+const NativeWebSocket = createRequire(import.meta.url)(
+  "../node_modules/playwright-core/lib/utilsBundle.js",
+).ws;
 
 test("mobile participant page is simple, rejects a closed session and handles Unicode", async ({
   page,
@@ -288,4 +292,46 @@ test("hidden comments are discarded instead of replayed after showing", async ({
         .data.some((v, i) => i % 4 === 3 && v > 0);
     }),
   ).toBe(false);
+});
+
+test("participant posts from a custom session URL to connected presenters", async ({
+  page,
+  request,
+}) => {
+  const response = await request.post("http://127.0.0.1:3000/api/sessions", {
+    data: { id: "Conference-2026_" + Date.now() },
+  });
+  expect(response.status()).toBe(201);
+  const session = await response.json();
+  const ws = new NativeWebSocket(
+    `ws://127.0.0.1:3000/api/sessions/${session.id}/presenter`,
+    { headers: { Authorization: `Bearer ${session.token}` } },
+  );
+  try {
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", resolve);
+      ws.once("error", reject);
+    });
+    await new Promise<void>((resolve) => {
+      ws.on("message", (raw) => {
+        const event = JSON.parse(String(raw));
+        if (event.type === "status" && event.accepting) resolve();
+      });
+      ws.send(JSON.stringify({ type: "set_accepting", accepting: true }));
+    });
+    await page.goto(session.participant_url);
+    await expect(page.locator("#status")).toHaveText("● コメント受付中");
+    const received = new Promise<any>((resolve) => {
+      ws.on("message", (raw) => {
+        const event = JSON.parse(String(raw));
+        if (event.type === "comment") resolve(event.comment);
+      });
+    });
+    await page.locator("#text").fill("共有プレゼンに参加 🎉");
+    await page.getByRole("button", { name: "送信", exact: true }).click();
+    await expect(page.getByRole("status")).toHaveText("送信しました！");
+    expect((await received).text).toBe("共有プレゼンに参加 🎉");
+  } finally {
+    ws.close();
+  }
 });
