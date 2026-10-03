@@ -2061,6 +2061,8 @@ name = "nico-slide"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "core-foundation",
+ "core-graphics",
  "futures-util",
  "nico-server",
  "objc2",

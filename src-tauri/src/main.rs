@@ -92,24 +92,149 @@ fn broadcast(app: &tauri::AppHandle) {
 fn snapshot(app: tauri::AppHandle) -> Snapshot {
     snapshot_of(&app)
 }
+#[cfg(not(target_os = "macos"))]
 fn monitor_id(m: &tauri::Monitor, index: usize) -> String {
     m.name()
         .cloned()
         .unwrap_or_else(|| format!("monitor-{index}"))
 }
-#[tauri::command]
-fn monitors(app: tauri::AppHandle) -> Result<Vec<MonitorInfo>, String> {
-    Ok(app
-        .available_monitors()
-        .map_err(|e| e.to_string())?
+#[cfg(target_os = "macos")]
+fn native_display_ids() -> Result<Vec<u32>, String> {
+    use core_graphics::display::CGGetActiveDisplayList;
+
+    let mut count = 0;
+    let status = unsafe { CGGetActiveDisplayList(0, std::ptr::null_mut(), &mut count) };
+    if status != 0 {
+        return Err(format!("モニター情報を取得できませんでした ({status})。"));
+    }
+    let mut ids = vec![0; count as usize];
+    let status = unsafe { CGGetActiveDisplayList(count, ids.as_mut_ptr(), &mut count) };
+    if status != 0 {
+        return Err(format!("モニター情報を取得できませんでした ({status})。"));
+    }
+    ids.truncate(count as usize);
+    Ok(ids)
+}
+#[cfg(target_os = "macos")]
+fn display_uuid(display_id: u32) -> Result<String, String> {
+    use core_foundation::{base::TCFType, uuid::CFUUID};
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn CGDisplayCreateUUIDFromDisplayID(display: u32) -> core_foundation::uuid::CFUUIDRef;
+    }
+
+    let raw = unsafe { CGDisplayCreateUUIDFromDisplayID(display_id) };
+    if raw.is_null() {
+        return Err("モニターの識別情報を取得できませんでした。".into());
+    }
+    let uuid = unsafe { CFUUID::wrap_under_create_rule(raw) };
+    let bytes = unsafe { core_foundation::uuid::CFUUIDGetUUIDBytes(uuid.as_concrete_TypeRef()) };
+    Ok(format!(
+        "cg-display:{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes.byte0,
+        bytes.byte1,
+        bytes.byte2,
+        bytes.byte3,
+        bytes.byte4,
+        bytes.byte5,
+        bytes.byte6,
+        bytes.byte7,
+        bytes.byte8,
+        bytes.byte9,
+        bytes.byte10,
+        bytes.byte11,
+        bytes.byte12,
+        bytes.byte13,
+        bytes.byte14,
+        bytes.byte15,
+    ))
+}
+fn canonical_monitor_ids(
+    before: &[u32],
+    after: &[u32],
+    expected_count: usize,
+    uuids: Result<Vec<String>, String>,
+) -> Result<Vec<String>, String> {
+    if before != after || before.len() != expected_count {
+        return Err("モニター構成が変更されました。もう一度お試しください。".into());
+    }
+    let ids = uuids?;
+    if ids.len() != expected_count {
+        return Err("モニター情報の対応付けに失敗しました。".into());
+    }
+    let unique: std::collections::HashSet<_> = ids.iter().collect();
+    if unique.len() != ids.len() {
+        return Err("モニターの識別情報が重複しています。".into());
+    }
+    Ok(ids)
+}
+fn monitor_labels(names: Vec<String>) -> Vec<String> {
+    let mut totals = std::collections::HashMap::new();
+    for name in &names {
+        *totals.entry(name.clone()).or_insert(0usize) += 1;
+    }
+    let mut ordinals = std::collections::HashMap::new();
+    names
+        .into_iter()
+        .map(|name| {
+            if totals[name.as_str()] == 1 {
+                name
+            } else {
+                let ordinal = ordinals.entry(name.clone()).or_insert(0usize);
+                *ordinal += 1;
+                format!("{name} ({ordinal})")
+            }
+        })
+        .collect()
+}
+fn selected_monitor_index(ids: &[String], selected_id: &str) -> Option<usize> {
+    ids.iter().position(|id| id == selected_id)
+}
+#[cfg(target_os = "macos")]
+fn available_monitors_with_ids(
+    app: &tauri::AppHandle,
+) -> Result<(Vec<tauri::Monitor>, Vec<String>), String> {
+    let before = native_display_ids()?;
+    let monitors = app.available_monitors().map_err(|e| e.to_string())?;
+    let after = native_display_ids()?;
+    let uuids = before.iter().copied().map(display_uuid).collect();
+    let ids = canonical_monitor_ids(&before, &after, monitors.len(), uuids)?;
+    Ok((monitors, ids))
+}
+#[cfg(not(target_os = "macos"))]
+fn available_monitors_with_ids(
+    app: &tauri::AppHandle,
+) -> Result<(Vec<tauri::Monitor>, Vec<String>), String> {
+    let monitors = app.available_monitors().map_err(|e| e.to_string())?;
+    let ids = monitors
         .iter()
         .enumerate()
-        .map(|(i, m)| MonitorInfo {
-            id: monitor_id(m, i),
-            name: m
-                .name()
-                .cloned()
-                .unwrap_or_else(|| format!("画面 {}", i + 1)),
+        .map(|(index, monitor)| monitor_id(monitor, index))
+        .collect();
+    Ok((monitors, ids))
+}
+#[tauri::command]
+fn monitors(app: tauri::AppHandle) -> Result<Vec<MonitorInfo>, String> {
+    let (monitors, ids) = available_monitors_with_ids(&app)?;
+    let names = monitor_labels(
+        monitors
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                m.name()
+                    .cloned()
+                    .unwrap_or_else(|| format!("画面 {}", i + 1))
+            })
+            .collect(),
+    );
+    Ok(monitors
+        .iter()
+        .zip(ids)
+        .zip(names)
+        .map(|((m, id), name)| MonitorInfo {
+            id,
+            name,
             width: m.size().width,
             height: m.size().height,
             scale: m.scale_factor(),
@@ -147,12 +272,9 @@ fn place_overlay(app: &tauri::AppHandle) -> Result<(), String> {
         .unwrap()
         .monitor
         .clone();
-    let monitors = app.available_monitors().map_err(|e| e.to_string())?;
-    let m = monitors
-        .iter()
-        .enumerate()
-        .find(|(i, m)| monitor_id(m, *i) == id)
-        .map(|(_, m)| m)
+    let (monitors, ids) = available_monitors_with_ids(app)?;
+    let m = selected_monitor_index(&ids, &id)
+        .and_then(|index| monitors.get(index))
         .ok_or("表示先のモニターを選択してください。")?;
     let w = app
         .get_webview_window("overlay")
@@ -180,6 +302,90 @@ fn place_overlay(app: &tauri::AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_ids_select_same_named_monitors_independently() {
+        let ids = vec![
+            "cg-display:11111111-1111-1111-1111-111111111111".into(),
+            "cg-display:22222222-2222-2222-2222-222222222222".into(),
+        ];
+
+        assert_eq!(selected_monitor_index(&ids, &ids[0]), Some(0));
+        assert_eq!(selected_monitor_index(&ids, &ids[1]), Some(1));
+    }
+
+    #[test]
+    fn legacy_name_only_selection_is_rejected() {
+        let ids = vec!["cg-display:11111111-1111-1111-1111-111111111111".into()];
+
+        assert_eq!(selected_monitor_index(&ids, "Studio Display"), None);
+    }
+
+    #[test]
+    fn duplicate_monitor_names_get_connection_local_ordinals() {
+        assert_eq!(
+            monitor_labels(vec![
+                "Studio Display".into(),
+                "Built-in Retina Display".into(),
+                "Studio Display".into(),
+            ]),
+            vec![
+                "Studio Display (1)",
+                "Built-in Retina Display",
+                "Studio Display (2)",
+            ]
+        );
+    }
+
+    #[test]
+    fn canonical_ids_reject_count_mismatch() {
+        let result = canonical_monitor_ids(
+            &[1, 2],
+            &[1, 2],
+            1,
+            Ok(vec!["cg-display:a".into(), "cg-display:b".into()]),
+        );
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn canonical_ids_reject_same_count_reorder_or_replacement() {
+        let reordered = canonical_monitor_ids(
+            &[1, 2],
+            &[2, 1],
+            2,
+            Ok(vec!["cg-display:a".into(), "cg-display:b".into()]),
+        );
+        let replaced = canonical_monitor_ids(
+            &[1, 2],
+            &[1, 3],
+            2,
+            Ok(vec!["cg-display:a".into(), "cg-display:c".into()]),
+        );
+
+        assert!(reordered.is_err());
+        assert!(replaced.is_err());
+    }
+
+    #[test]
+    fn canonical_ids_reject_duplicate_uuids() {
+        let result = canonical_monitor_ids(
+            &[1, 2],
+            &[1, 2],
+            2,
+            Ok(vec!["cg-display:a".into(), "cg-display:a".into()]),
+        );
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn canonical_ids_reject_uuid_conversion_failure() {
+        let result = canonical_monitor_ids(&[1], &[1], 1, Err("uuid conversion failed".into()));
+
+        assert!(result.is_err());
+    }
 
     #[test]
     fn geometry_from_retina_to_standard_display() {
