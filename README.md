@@ -96,11 +96,18 @@ IaCはローカルでKustomizeの展開確認済みですが、実クラスタ�
 
 ## 検証
 
+### 異なる拡大率のモニター
+
+表示先は接続中のモニターから1台選択します。Windowsでは表示先の物理ピクセル座標・サイズを使い、macOSでは各モニターの拡大率で論理座標へ変換します。WindowsにmacOSの変換を適用すると、移動前のDPIで再変換されて表示位置や大きさがずれるため、OSごとに処理を分けています。解像度・配置変更は2秒間隔で追従し、選択した画面が切断された場合は表示を停止します。
+
+Windowsの100%・125%・150%・200%の組み合わせ、負の座標、上下配置、DPI変更後のサイズ補正は単体テストで確認しています。2026-10-03のWindows実機確認は1画面（1280×800）での起動・サーバー接続・QRオーバーレイ表示までです。複数画面の実機では、拡大率が異なる画面の相互切替、左・上側への配置、表示中の拡大率変更と抜き差しを追加確認してください。
+
 ```sh
 npm test
 npm run build
 cargo test -p nico-server
 cargo check -p nico-slide
+cargo test -p nico-slide
 npx playwright install chromium
 npm run test:e2e
 ```

@@ -118,6 +118,9 @@ test("renderer survives one simulated hour with bounded retained comments", asyn
       size: "big",
       position: "top",
     });
+    // Fixed comments start 180 vpos (1.8 seconds) after receipt.
+    // The simulated clock must reach their scheduled start before checking pixels.
+    time += 1800;
     (renderer as any).draw();
     const pixels = document
       .querySelector("canvas")!
@@ -256,7 +259,9 @@ test("overlay keeps rendering when animation frames are suspended", async ({
             .getImageData(0, 0, canvas.width, canvas.height)
             .data.some((v, i) => i % 4 === 3 && v > 0);
         }),
-      { timeout: 2000 },
+      // Allow the 1.8-second scheduled start plus the 100ms fallback timer
+      // and polling overhead, including on slower CI workers.
+      { timeout: 5000, intervals: [100] },
     )
     .toBe(true);
 });
@@ -282,7 +287,9 @@ test("hidden comments are discarded instead of replayed after showing", async ({
     (window as any).fixture.visible = true;
     await (window as any).emitFixture("state", (window as any).fixture);
   });
-  await page.waitForTimeout(250);
+  // Check after the scheduled start so an accidentally queued comment cannot
+  // pass merely because its 1.8-second display delay has not elapsed yet.
+  await page.waitForTimeout(2100);
   expect(
     await page.locator("canvas").evaluate((c) => {
       const canvas = c as HTMLCanvasElement;
