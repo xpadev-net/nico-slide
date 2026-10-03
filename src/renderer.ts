@@ -34,6 +34,7 @@ export class LiveRenderer {
   private recent: { at: number; comment: Comment; id: number }[] = [];
   private sequence = 0;
   private frame = 0;
+  private fallback = 0;
   private disposed = false;
   constructor(
     private canvas: HTMLCanvasElement,
@@ -61,10 +62,22 @@ export class LiveRenderer {
     const id = ++this.sequence;
     this.recent.push({ at: now, comment, id });
     this.renderer.addComments(formatComment(comment, id, now - this.epoch));
-    if (!this.frame) this.frame = requestAnimationFrame(this.draw);
+    if (!this.frame) this.schedule();
+  }
+  private schedule() {
+    this.frame = requestAnimationFrame(this.draw);
+    // Nonactivating WebKit windows can stop animation frames while still visible.
+    // Race a timer against the frame; only one callback draws and schedules next.
+    this.fallback = window.setTimeout(this.draw, 100);
+  }
+  private cancelFrame() {
+    cancelAnimationFrame(this.frame);
+    clearTimeout(this.fallback);
+    this.frame = this.fallback = 0;
   }
   private draw = () => {
-    this.frame = 0;
+    this.cancelFrame();
+    if (this.disposed) return;
     const now = performance.now();
     this.recent = this.recent.filter((c) => now - c.at < 10000);
     if (this.recent.length === 0) {
@@ -82,12 +95,11 @@ export class LiveRenderer {
       );
     }
     this.renderer.drawCanvas(Math.floor((now - this.epoch) / 10));
-    this.frame = requestAnimationFrame(this.draw);
+    this.schedule();
   };
   clear() {
     if (this.disposed) return;
-    cancelAnimationFrame(this.frame);
-    this.frame = 0;
+    this.cancelFrame();
     this.recent = [];
     this.renderer.destroy();
     this.epoch = this.rotatedAt = performance.now();
@@ -98,7 +110,7 @@ export class LiveRenderer {
   }
   destroy() {
     this.disposed = true;
-    cancelAnimationFrame(this.frame);
+    this.cancelFrame();
     this.renderer.destroy();
     this.recent = [];
     this.canvas

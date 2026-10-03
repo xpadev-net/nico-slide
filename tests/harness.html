@@ -10,9 +10,11 @@
       import { mockIPC } from "/node_modules/@tauri-apps/api/mocks.js";
       import { emit } from "/node_modules/@tauri-apps/api/event.js";
       window.isTauri = true;
+      window.emitFixture = emit;
       window.fixture = {
         settings: {
           server_url: "https://nico-slide.xpa.dev",
+          session_id: "",
           local: false,
           port: 3000,
           monitor: "display",

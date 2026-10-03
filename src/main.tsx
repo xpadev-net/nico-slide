@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import QRCode from "qrcode";
 import { LiveRenderer } from "./renderer";
 import type { Comment, Monitor, Settings, Snapshot } from "./types";
@@ -9,6 +9,7 @@ import "./style.css";
 
 const defaults: Settings = {
   server_url: "https://nico-slide.xpa.dev",
+  session_id: "",
   local: false,
   port: 3000,
   monitor: "",
@@ -108,6 +109,14 @@ function Overlay() {
   }, [s.scale]);
   useEffect(() => {
     document.documentElement.classList.add("overlay-root");
+    const report = (event: ErrorEvent) => {
+      void emit(
+        "display-error",
+        `コメント描画に失敗しました: ${event.message}`,
+      );
+    };
+    window.addEventListener("error", report);
+    return () => window.removeEventListener("error", report);
   }, []);
   const showQr = s.qr_visible && !!qr && state.connection.connected;
   const join = s.display_mode === "join";
@@ -151,6 +160,7 @@ function Manager() {
   const s = state.settings;
   const [screens, setScreens] = useState<Monitor[]>([]);
   const [server, setServer] = useState(defaults.server_url);
+  const [sessionId, setSessionId] = useState("");
   const [port, setPort] = useState(3000);
   const [local, setLocal] = useState(false);
   const [error, setError] = useState("");
@@ -175,6 +185,7 @@ function Manager() {
     }
     void invoke<Snapshot>("snapshot").then((v) => {
       setServer(v.settings.server_url);
+      setSessionId(v.settings.session_id);
       setPort(v.settings.port);
       setLocal(v.settings.local);
       if (!autoConnected) {
@@ -203,7 +214,13 @@ function Manager() {
     setError("");
     try {
       await invoke("save_settings", {
-        settings: { ...s, server_url: server, local, port },
+        settings: {
+          ...s,
+          server_url: server,
+          session_id: sessionId.trim(),
+          local,
+          port,
+        },
       });
       await invoke("connect_server");
     } catch (e) {
@@ -397,6 +414,20 @@ function Manager() {
       <details>
         <summary>接続設定</summary>
         <label className="field">
+          セッションID（任意）
+          <input
+            value={sessionId}
+            maxLength={64}
+            onChange={(e) => setSessionId(e.target.value)}
+            placeholder="空欄で自動生成"
+            autoCapitalize="none"
+            spellCheck={false}
+          />
+        </label>
+        <p className="note">
+          半角英数字・ハイフン・アンダースコア、最大64文字。同じIDで同じセッションに参加できます。
+        </p>
+        <label className="field">
           サーバーURL
           <input
             type="url"
@@ -435,7 +466,7 @@ function Manager() {
           新しいセッションを作成
         </button>
         <p className="note">
-          作成すると参加用URLが変わります。接続が切れた場合は、同じセッションへ自動で再接続します。
+          同じIDの表示アプリへコメントを共有します。受付の開始・停止は全アプリ共通です。接続が切れた場合は、同じセッションへ自動で再接続します。
         </p>
       </details>
       <p className="note">

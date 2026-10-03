@@ -201,3 +201,91 @@ test("minimal management controls and QR visibility setting", async ({
   await expect(page.getByRole("button", { name: "受付を停止" })).toBeVisible();
   await page.screenshot({ path: "artifacts/manager.png", fullPage: true });
 });
+
+test("management saves a custom session ID and can return to automatic IDs", async ({
+  page,
+}) => {
+  await page.goto("/tests/harness.html");
+  await page.getByText("接続設定", { exact: true }).click();
+  const id = page.getByRole("textbox", { name: "セッションID（任意）" });
+  await expect(id).toHaveValue("");
+  await id.fill(" conference-2026 ");
+  await page.getByRole("button", { name: "新しいセッションを作成" }).click();
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as any).fixture.settings.session_id),
+    )
+    .toBe("conference-2026");
+  await id.fill("");
+  await page.getByRole("button", { name: "新しいセッションを作成" }).click();
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as any).fixture.settings.session_id),
+    )
+    .toBe("");
+});
+
+test("overlay keeps rendering when animation frames are suspended", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    window.requestAnimationFrame = () => 1;
+  });
+  await page.goto("/tests/harness.html?overlay");
+  await expect(page.getByAltText("コメント投稿用QRコード")).toBeVisible();
+  await page.evaluate(() =>
+    (window as any).emitFixture("comment", {
+      id: "paused-frame-test",
+      text: "テストコメントです 🎉",
+      color: "white",
+      size: "medium",
+      position: "flow",
+    }),
+  );
+  await expect
+    .poll(
+      () =>
+        page.locator("canvas").evaluate((c) => {
+          const canvas = c as HTMLCanvasElement;
+          return canvas
+            .getContext("2d")!
+            .getImageData(0, 0, canvas.width, canvas.height)
+            .data.some((v, i) => i % 4 === 3 && v > 0);
+        }),
+      { timeout: 2000 },
+    )
+    .toBe(true);
+});
+
+test("hidden comments are discarded instead of replayed after showing", async ({
+  page,
+}) => {
+  await page.goto("/tests/harness.html?overlay");
+  await expect(page.getByAltText("コメント投稿用QRコード")).toBeVisible();
+  await page.evaluate(async () => {
+    (window as any).fixture.visible = false;
+    await (window as any).emitFixture("state", (window as any).fixture);
+  });
+  await page.waitForTimeout(50);
+  await page.evaluate(async () => {
+    await (window as any).emitFixture("comment", {
+      id: "hidden",
+      text: "表示しないコメント",
+      color: "white",
+      size: "big",
+      position: "top",
+    });
+    (window as any).fixture.visible = true;
+    await (window as any).emitFixture("state", (window as any).fixture);
+  });
+  await page.waitForTimeout(250);
+  expect(
+    await page.locator("canvas").evaluate((c) => {
+      const canvas = c as HTMLCanvasElement;
+      return canvas
+        .getContext("2d")!
+        .getImageData(0, 0, canvas.width, canvas.height)
+        .data.some((v, i) => i % 4 === 3 && v > 0);
+    }),
+  ).toBe(false);
+});
