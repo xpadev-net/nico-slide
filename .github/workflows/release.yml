@@ -24,12 +24,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  bump:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write # master へのコミットとタグの push
-      actions: write # タグを指定したワークフローの起動
+    outputs:
+      new_version: ${{ steps.version.outputs.new_version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -115,12 +116,21 @@ jobs:
           git commit -m "chore: bump version to v${NEW_VERSION}"
           git tag "v${NEW_VERSION}"
           git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git push origin HEAD:master "refs/tags/v${NEW_VERSION}"
+          git push --atomic origin HEAD:master "refs/tags/v${NEW_VERSION}"
 
+  # 失敗したdispatchだけを再実行してもバージョン更新・タグ作成を繰り返さないよう別ジョブにしています。
+  dispatch:
+    runs-on: ubuntu-latest
+    needs: bump
+    timeout-minutes: 5
+    permissions:
+      actions: write # タグを指定したワークフローの起動
+    steps:
       - name: Dispatch tag builds
         env:
-          NEW_VERSION: ${{ steps.version.outputs.new_version }}
+          NEW_VERSION: ${{ needs.bump.outputs.new_version }}
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh workflow run macos-signed.yml --ref "v${NEW_VERSION}"
           gh workflow run container.yml --ref "v${NEW_VERSION}"
