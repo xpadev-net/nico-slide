@@ -69,7 +69,14 @@ export class LiveRenderer {
   // are kept and the viewport is re-evaluated on the next drawCanvas call.
   resize(width: number, height: number) {
     if (this.disposed) return;
-    this.surface.setSize(Math.max(1, width), Math.max(1, height));
+    const w = Math.max(1, Math.round(width));
+    const h = Math.max(1, Math.round(height));
+    // setSize clears the canvas and resets its transform even for identical
+    // dimensions, and drawCanvas only recovers when it sees a size change.
+    // A DPI change that leaves the backing size unchanged must be a no-op.
+    const current = this.surface.getSize();
+    if (current.width === w && current.height === h) return;
+    this.surface.setSize(w, h);
     if (this.recent.length > 0 && !this.frame) this.schedule();
   }
   add(comment: Comment) {
