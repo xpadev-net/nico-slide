@@ -2,7 +2,7 @@ name: Release
 
 # バージョン更新・コミット・タグ作成・ビルド系ワークフローの起動を一括で行います。
 # GITHUB_TOKEN で push したタグは他のワークフローを起動しないため、
-# タグ作成後に署名済みmacOSビルドとサーバーイメージを workflow_dispatch で明示的に起動します。
+# タグ作成後に署名済みmacOSビルド・Windowsビルド・サーバーイメージを workflow_dispatch で明示的に起動します。
 on:
   workflow_dispatch:
     inputs:
@@ -123,4 +123,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh workflow run macos-signed.yml --ref "v${NEW_VERSION}"
+          gh workflow run windows.yml --ref "v${NEW_VERSION}"
           gh workflow run container.yml --ref "v${NEW_VERSION}"
