@@ -232,6 +232,82 @@ test("management saves a custom session ID and can return to automatic IDs", asy
     .toBe("");
 });
 
+test("invalid join settings preserve the active presenter and saved settings", async ({
+  page,
+}) => {
+  await page.goto("/tests/harness.html");
+  await page.getByRole("button", { name: "受付を開始", exact: true }).click();
+  await page.getByText("接続設定", { exact: true }).click();
+  await page
+    .getByLabel("管理キー（既存セッションに参加する場合）", { exact: true })
+    .fill("key");
+  for (const local of [false, true]) {
+    if (local) {
+      await page
+        .getByLabel("セッションID（任意）", { exact: true })
+        .fill("conference");
+      await page.getByLabel("このPCでサーバーを起動").check();
+    }
+    await page
+      .getByRole("button", { name: "既存セッションに参加", exact: true })
+      .click();
+    await expect(
+      page.getByText(
+        "既存セッションへの参加にはセッションIDと外部サーバーURLを指定してください。",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "受付を停止", exact: true }),
+    ).toBeEnabled();
+    expect(
+      await page.evaluate(() => ({
+        connected: (window as any).fixture.connection.connected,
+        local: (window as any).fixture.settings.local,
+        id: (window as any).fixture.settings.session_id,
+        token: (window as any).lastConnect?.managementToken ?? null,
+      })),
+    ).toEqual({ connected: true, local: false, id: "", token: null });
+  }
+});
+
+test("management keys are passed only to connection and never saved in settings", async ({
+  page,
+}) => {
+  await page.goto("/tests/harness.html");
+  await page.getByText("接続設定", { exact: true }).click();
+  await page
+    .getByRole("button", { name: "他の表示アプリ用の管理キーを表示" })
+    .click();
+  await expect(
+    page.getByLabel("共有する管理キー", { exact: true }),
+  ).toHaveValue("fixture-management-key");
+  await page.getByRole("button", { name: "管理キーを隠す" }).click();
+  await expect(
+    page.getByLabel("共有する管理キー", { exact: true }),
+  ).toHaveCount(0);
+  await page
+    .getByLabel("セッションID（任意）", { exact: true })
+    .fill("shared-session");
+  const key = page.getByLabel("管理キー（既存セッションに参加する場合）", {
+    exact: true,
+  });
+  await key.fill("fixture-management-key");
+  await expect(key).toHaveAttribute("type", "password");
+  await page
+    .getByRole("button", { name: "既存セッションに参加", exact: true })
+    .click();
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as any).lastConnect.managementToken),
+    )
+    .toBe("fixture-management-key");
+  await expect(key).toHaveValue("");
+  expect(
+    await page.evaluate(() => JSON.stringify((window as any).fixture)),
+  ).not.toContain("fixture-management-key");
+});
+
 test("overlay keeps rendering when animation frames are suspended", async ({
   page,
 }) => {
@@ -301,7 +377,7 @@ test("hidden comments are discarded instead of replayed after showing", async ({
   ).toBe(false);
 });
 
-test("participant posts from a custom session URL to connected presenters", async ({
+test("participant posts using a separate public URL for a custom session", async ({
   page,
   request,
 }) => {
@@ -310,6 +386,9 @@ test("participant posts from a custom session URL to connected presenters", asyn
   });
   expect(response.status()).toBe(201);
   const session = await response.json();
+  expect(new URL(session.participant_url).pathname).not.toBe(
+    `/s/${session.id}`,
+  );
   const ws = new NativeWebSocket(
     `ws://127.0.0.1:3000/api/sessions/${session.id}/presenter`,
     { headers: { Authorization: `Bearer ${session.token}` } },
@@ -361,4 +440,49 @@ test("clearing a Retina canvas does not accumulate drawing scale", async ({
     return { initial: [initial.a, initial.d], after: [after.a, after.d] };
   });
   expect(result.after).toEqual(result.initial);
+});
+
+test("renderer supports non-16:9 canvases and in-place resize", async ({
+  page,
+}) => {
+  await page.goto("/?overlay");
+  await page.evaluate(async () => {
+    const { LiveRenderer } = await import("/src/renderer.ts");
+    const canvas = document.querySelector("canvas")!;
+    canvas.width = 2560;
+    canvas.height = 1080; // 21:9, wider than the 1920x1080 stage
+    const renderer = new LiveRenderer(canvas, 1);
+    (window as any).wideRenderer = renderer;
+    renderer.add({
+      id: "wide",
+      text: "ultrawide",
+      color: "white",
+      size: "big",
+      position: "top",
+    });
+  });
+  const drawn = () =>
+    page.locator("canvas").evaluate((c) => {
+      const canvas = c as HTMLCanvasElement;
+      const data = canvas
+        .getContext("2d")!
+        .getImageData(0, 0, canvas.width, canvas.height).data;
+      return data.some((v, i) => i % 4 === 3 && v > 0);
+    });
+  // Comments appear after the 1.8s lead-in; fixed ones stay for a few seconds.
+  await expect.poll(drawn, { timeout: 5000 }).toBe(true);
+  // Identical-size resize (e.g. a DPI change) must not clear the canvas.
+  await page.evaluate(() => (window as any).wideRenderer.resize(2560, 1080));
+  expect(await drawn()).toBe(true);
+  // Portrait resize keeps the comment and redraws it.
+  await page.evaluate(() => (window as any).wideRenderer.resize(1080, 1920));
+  expect(
+    await page
+      .locator("canvas")
+      .evaluate((c) => [
+        (c as HTMLCanvasElement).width,
+        (c as HTMLCanvasElement).height,
+      ]),
+  ).toEqual([1080, 1920]);
+  await expect.poll(drawn, { timeout: 3000 }).toBe(true);
 });

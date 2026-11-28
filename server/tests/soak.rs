@@ -74,7 +74,7 @@ async fn sustained_delivery() {
     let total = seconds * 10;
     for n in 0..total {
         tick.tick().await;
-        let response=http.post(format!("{base}/api/sessions/{}/comments",session.id)).json(&serde_json::json!({"text":format!("{n} テスト🎉"),"color":"white","size":"medium","position":"flow"})).send().await.unwrap();
+        let response=http.post(format!("{base}/api/sessions/{}/comments",session.participant_url.rsplit('/').next().unwrap())).json(&serde_json::json!({"text":format!("{n} テスト🎉"),"color":"white","size":"medium","position":"flow"})).send().await.unwrap();
         assert_eq!(response.status(), 202);
     }
     tokio::time::timeout(Duration::from_secs(2), async {
