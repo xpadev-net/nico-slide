@@ -97,7 +97,7 @@ HTTP/WebSocket結合テストでセッション分離、認証、再接続、受
 
 ## リリース手順（メンテナー向け）
 
-Actionsの **Release** ワークフローを手動実行し、`patch` / `minor` / `major` を選びます。バージョン更新（`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`Cargo.toml`、`Cargo.lock`）のコミットとタグ作成を行い、続けて署名済みmacOSビルド、Windowsビルド、サーバーイメージのワークフローを起動します。ビルド成果物は下書きのGitHub Releaseに添付されます。
+Actionsの **Release** ワークフローを手動実行し、`patch` / `minor` / `major` を選びます。バージョン更新（`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`Cargo.toml`、`Cargo.lock`）のコミットとタグ作成を行い、続けて署名済みmacOSビルド、Windowsビルド、サーバーイメージのワークフローを起動します。ビルド成果物は下書きのGitHub Releaseに添付されます。ビルド完了後、添付された成果物を確認し、GitHubの画面から下書きを手動で公開してください。
 
 macOSの署名・公証には、Actions Secretsに以下の登録が必要です（秘密鍵やパスワードはリポジトリ・ログ・Issueに保存しないでください）。
 
