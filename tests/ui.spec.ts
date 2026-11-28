@@ -362,3 +362,27 @@ test("clearing a Retina canvas does not accumulate drawing scale", async ({
   });
   expect(result.after).toEqual(result.initial);
 });
+
+test("renderer supports non-16:9 canvases and in-place resize", async ({
+  page,
+}) => {
+  await page.goto("/?overlay");
+  const covered = await page.evaluate(async () => {
+    const { LiveRenderer } = await import("/src/renderer.ts");
+    const canvas = document.querySelector("canvas")!;
+    canvas.width = 2560;
+    canvas.height = 1080; // 21:9, wider than the 1920x1080 stage
+    const renderer = new LiveRenderer(canvas, 1);
+    renderer.add({
+      id: "wide",
+      text: "ultrawide",
+      color: "white",
+      size: "big",
+      position: "top",
+    });
+    renderer.resize(1080, 1920); // portrait: stage sides are cropped
+    await new Promise((r) => setTimeout(r, 300));
+    return { width: canvas.width, height: canvas.height };
+  });
+  expect(covered).toEqual({ width: 1080, height: 1920 });
+});

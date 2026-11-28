@@ -29,6 +29,9 @@ export function formatComment(
 // Rotate timelines and image caches so a long presentation has bounded memory.
 export class LiveRenderer {
   private renderer: NiconiComments;
+  private surface!: InstanceType<
+    typeof NiconiComments.internal.renderer.CanvasRenderer
+  >;
   private epoch = performance.now();
   private rotatedAt = this.epoch;
   private recent: { at: number; comment: Comment; id: number }[] = [];
@@ -44,21 +47,30 @@ export class LiveRenderer {
   }
   private create(data: FormattedCommentInput[]) {
     // CanvasRenderer keeps the context transform when destroyed, and the next
-    // NiconiComments instance multiplies it by the canvas-to-1920x1080 scale.
-    // Reset before every recreation (clear/rotation/resize), especially on Retina.
+    // NiconiComments instance multiplies it by the canvas scale.
+    // Reset before every recreation (clear/rotation), especially on Retina.
     const context = this.canvas.getContext("2d");
     context?.setTransform(1, 0, 0, 1, 0, 0);
     context?.clearRect(0, 0, this.canvas.width, this.canvas.height);
     // An explicit 2D renderer can be destroyed/recreated on this canvas without
     // WebGL context loss; this is required by bounded-lifetime timeline rotation.
-    const surface = new NiconiComments.internal.renderer.CanvasRenderer(
+    this.surface = new NiconiComments.internal.renderer.CanvasRenderer(
       this.canvas,
     );
-    return new NiconiComments(surface, data, {
+    // niconicomments 0.5 lays out a 1920x1080 stage scaled to the canvas height
+    // and centered, so any canvas aspect ratio is supported without stretching.
+    return new NiconiComments(this.surface, data, {
       format: "formatted",
       mode: "html5",
       scale: this.scale,
     });
+  }
+  // Resize the drawing surface in place (any aspect ratio); comments in flight
+  // are kept and the viewport is re-evaluated on the next drawCanvas call.
+  resize(width: number, height: number) {
+    if (this.disposed) return;
+    this.surface.setSize(Math.max(1, width), Math.max(1, height));
+    if (this.recent.length > 0 && !this.frame) this.schedule();
   }
   add(comment: Comment) {
     if (this.disposed) return;
