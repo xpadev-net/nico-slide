@@ -117,7 +117,7 @@ jobs:
             target/universal-apple-darwin/release/bundle/dmg/*.dmg
 
       - name: Attach to GitHub release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
           draft: true
