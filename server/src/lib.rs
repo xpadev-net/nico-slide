@@ -86,12 +86,14 @@ struct Inner {
     touched: Instant,
 }
 pub struct Hub {
+    participant_id: String,
     accepting_tx: watch::Sender<bool>,
     inner: Mutex<Inner>,
 }
 impl Hub {
     pub fn new(token: String) -> Arc<Self> {
         Arc::new(Self {
+            participant_id: uuid::Uuid::new_v4().simple().to_string(),
             accepting_tx: watch::channel(false).0,
             inner: Mutex::new(Inner {
                 sessions: HashMap::new(),
@@ -160,9 +162,24 @@ impl Registry {
             })
             .cloned()
     }
+    fn participant_room(&self, id: &str) -> Option<Arc<Hub>> {
+        self.rooms
+            .lock()
+            .unwrap()
+            .values()
+            .find(|h| {
+                if h.participant_id != id {
+                    return false;
+                }
+                let i = h.inner.lock().unwrap();
+                !i.sessions.is_empty() || i.touched.elapsed() < Duration::from_secs(1800)
+            })
+            .cloned()
+    }
 }
 async fn create_session(
     State(r): State<Arc<Registry>>,
+    headers: HeaderMap,
     body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Response {
     let body = match body {
@@ -213,6 +230,12 @@ async fn create_session(
         .and_then(|id| rooms.get(id).map(|h| (id, h)))
     {
         let mut inner = hub.inner.lock().unwrap();
+        if !authorized(&inner, bearer(&headers)) {
+            return error(
+                StatusCode::UNAUTHORIZED,
+                "既存セッションへの参加には管理キーが必要です。",
+            );
+        }
         let active: Vec<_> = inner.sessions.keys().cloned().collect();
         inner.tokens.retain(|token, issued| {
             active.contains(token) || issued.elapsed() < Duration::from_secs(1800)
@@ -231,10 +254,14 @@ async fn create_session(
             Json(SessionInfo {
                 id: id.clone(),
                 token,
-                participant_url: format!("{}/s/{id}", r.public_url),
+                participant_url: format!("{}/s/{}", r.public_url, hub.participant_id),
             }),
         )
             .into_response();
+    }
+    // A stale or mistyped invitation must never create a new session.
+    if headers.contains_key("authorization") {
+        return error(StatusCode::NOT_FOUND, "参加先のセッションが存在しません。");
     }
     if rooms.len() >= 100 {
         return error(
@@ -248,12 +275,14 @@ async fn create_session(
             break id;
         }
     });
-    rooms.insert(id.clone(), Hub::new(token.clone()));
+    let hub = Hub::new(token.clone());
+    let participant_url = format!("{}/s/{}", r.public_url, hub.participant_id);
+    rooms.insert(id.clone(), hub);
     rate.1 += 1;
     (
         StatusCode::CREATED,
         Json(SessionInfo {
-            participant_url: format!("{}/s/{id}", r.public_url),
+            participant_url,
             id,
             token,
         }),
@@ -261,7 +290,7 @@ async fn create_session(
         .into_response()
 }
 async fn session_status(State(r): State<Arc<Registry>>, Path(id): Path<String>) -> Response {
-    match r.room(&id) {
+    match r.participant_room(&id) {
         Some(h) => Json(h.status()).into_response(),
         None => error(
             StatusCode::NOT_FOUND,
@@ -287,7 +316,7 @@ async fn session_submit(
             )
         }
     };
-    match r.room(&id) {
+    match r.participant_room(&id) {
         Some(h) => submit(State(h), input).await,
         None => error(StatusCode::NOT_FOUND, "このセッションは終了しています。"),
     }
@@ -408,20 +437,12 @@ async fn presenter(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let auth = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .unwrap_or("");
+    let auth = bearer(&headers);
     let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
     let id = uuid::Uuid::new_v4().to_string();
     {
         let mut i = h.inner.lock().unwrap();
-        let authorized = i.tokens.iter().any(|(token, issued)| {
-            (i.sessions.contains_key(token) || issued.elapsed() < Duration::from_secs(1800))
-                && bool::from(auth.as_bytes().ct_eq(token.as_bytes()))
-        });
-        if !authorized {
+        if !authorized(&i, auth) {
             return error(StatusCode::UNAUTHORIZED, "認証に失敗しました。");
         }
         if i.sessions.contains_key(auth) {
@@ -440,6 +461,19 @@ async fn presenter(
         .on_failed_upgrade(move |_| release(&failed_h, &failed_id))
         .on_upgrade(move |socket| run_session(socket, h, id, rx))
         .into_response()
+}
+fn bearer(headers: &HeaderMap) -> &str {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or("")
+}
+fn authorized(inner: &Inner, auth: &str) -> bool {
+    inner.tokens.iter().any(|(token, issued)| {
+        (inner.sessions.contains_key(token) || issued.elapsed() < Duration::from_secs(1800))
+            && bool::from(auth.as_bytes().ct_eq(token.as_bytes()))
+    })
 }
 fn release(h: &Hub, id: &str) {
     let mut i = h.inner.lock().unwrap();
@@ -523,6 +557,24 @@ mod tests {
     use super::*;
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
+    #[test]
+    fn expired_management_keys_cannot_authorize_joining() {
+        let h = Hub::new("expired".into());
+        let mut inner = h.inner.lock().unwrap();
+        inner
+            .tokens
+            .insert("expired".into(), Instant::now() - Duration::from_secs(1801));
+        assert!(!authorized(&inner, "expired"));
+        let (tx, _rx) = mpsc::channel(1);
+        inner.sessions.insert(
+            "expired".into(),
+            Session {
+                id: "active".into(),
+                tx,
+            },
+        );
+        assert!(authorized(&inner, "expired"));
+    }
     fn input() -> CommentInput {
         CommentInput {
             text: "こんにちは🎉".into(),
@@ -547,10 +599,11 @@ mod tests {
     }
     async fn post_to(h: Arc<Hub>) -> StatusCode {
         let r = Registry::new("http://localhost:3000".into());
+        let path = format!("/api/sessions/{}/comments", h.participant_id);
         r.rooms.lock().unwrap().insert("test".into(), h);
         router(r)
             .oneshot(
-                Request::post("/api/sessions/test/comments")
+                Request::post(path)
                     .header("content-type", "application/json")
                     .body(Body::from(serde_json::to_vec(&input()).unwrap()))
                     .unwrap(),
@@ -558,6 +611,87 @@ mod tests {
             .await
             .unwrap()
             .status()
+    }
+    #[tokio::test]
+    async fn old_participant_links_never_reach_recreated_sessions() {
+        use http_body_util::BodyExt;
+        async fn create(r: Arc<Registry>, id: &str) -> SessionInfo {
+            let response = router(r)
+                .oneshot(
+                    Request::post("/api/sessions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::json!({"id": id}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap()
+        }
+        for restart in [false, true] {
+            for use_public_id in [false, true] {
+                let mut r = Registry::new("http://localhost:3000".into());
+                let old = create(r.clone(), "conference").await;
+                let old_public = old.participant_url.rsplit('/').next().unwrap();
+                if restart {
+                    r = Registry::new("http://localhost:3000".into());
+                } else {
+                    r.rooms
+                        .lock()
+                        .unwrap()
+                        .get(&old.id)
+                        .unwrap()
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .touched = Instant::now() - Duration::from_secs(1801);
+                }
+                // Try both alias reuse and claiming the participant ID as an alias.
+                let new = create(r.clone(), if use_public_id { old_public } else { &old.id }).await;
+                assert_ne!(old.participant_url, new.participant_url);
+                let hub = r.room(&new.id).unwrap();
+                let (tx, mut rx) = mpsc::channel(1);
+                {
+                    let mut inner = hub.inner.lock().unwrap();
+                    inner.sessions.insert(
+                        new.token.clone(),
+                        Session {
+                            id: "new-presenter".into(),
+                            tx,
+                        },
+                    );
+                    inner.accepting = true;
+                }
+                for endpoint in ["status", "comments"] {
+                    let path = format!("/api/sessions/{old_public}/{endpoint}");
+                    let request = if endpoint == "status" {
+                        Request::get(path).body(Body::empty()).unwrap()
+                    } else {
+                        Request::post(path)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&input()).unwrap()))
+                            .unwrap()
+                    };
+                    assert_eq!(
+                        router(r.clone()).oneshot(request).await.unwrap().status(),
+                        StatusCode::NOT_FOUND
+                    );
+                }
+                assert!(rx.try_recv().is_err());
+                let response = router(r.clone())
+                    .oneshot(
+                        Request::post(format!("/api/sessions/{}/comments", hub.participant_id))
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&input()).unwrap()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::ACCEPTED);
+                assert_eq!(rx.try_recv().unwrap().input.text, input().text);
+            }
+        }
     }
     #[tokio::test]
     async fn stopped_and_queue_full() {

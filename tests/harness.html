@@ -36,6 +36,9 @@
       mockIPC(
         async (cmd, args) => {
           if (cmd === "snapshot") return structuredClone(window.fixture);
+          if (cmd === "session_access")
+            return { id: "shared-session", token: "fixture-management-key" };
+          if (cmd === "connect_server") window.lastConnect = args;
           if (cmd === "monitors")
             return [
               {

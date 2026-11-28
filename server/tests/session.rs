@@ -21,6 +21,10 @@ async fn session(client: &reqwest::Client, url: &str) -> SessionInfo {
     assert_eq!(response.status(), 201);
     response.json().await.unwrap()
 }
+fn participant_id(session: &SessionInfo) -> &str {
+    session.participant_url.rsplit('/').next().unwrap()
+}
+
 fn ws_request(
     base: &str,
     s: &SessionInfo,
@@ -80,7 +84,10 @@ async fn sessions_are_isolated_and_control_requires_owner_token() {
     }
     let now = Instant::now();
     let response = http
-        .post(format!("{base}/api/sessions/{}/comments", a.id))
+        .post(format!(
+            "{base}/api/sessions/{}/comments",
+            participant_id(&a)
+        ))
         .json(&comment())
         .send()
         .await
@@ -104,23 +111,29 @@ async fn sessions_are_isolated_and_control_requires_owner_token() {
     }
     assert!(now.elapsed() < Duration::from_secs(1));
     assert_eq!(
-        http.post(format!("{base}/api/sessions/{}/comments", b.id))
-            .json(&comment())
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        http.post(format!(
+            "{base}/api/sessions/{}/comments",
+            participant_id(&b)
+        ))
+        .json(&comment())
+        .send()
+        .await
+        .unwrap()
+        .status(),
         409
     );
     ws.close(None).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
-        http.post(format!("{base}/api/sessions/{}/comments", a.id))
-            .json(&comment())
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        http.post(format!(
+            "{base}/api/sessions/{}/comments",
+            participant_id(&a)
+        ))
+        .json(&comment())
+        .send()
+        .await
+        .unwrap()
+        .status(),
         409
     );
     let (mut reconnect, _) = tokio_tungstenite::connect_async(ws_request(&base, &a, &a.token))
@@ -161,7 +174,7 @@ async fn hundred_simultaneous_posts_remain_bounded() {
     let mut posts = tokio::task::JoinSet::new();
     for _ in 0..100 {
         let client = http.clone();
-        let url = format!("{base}/api/sessions/{}/comments", s.id);
+        let url = format!("{base}/api/sessions/{}/comments", participant_id(&s));
         posts.spawn(async move {
             client
                 .post(url)
@@ -192,7 +205,7 @@ async fn malformed_input_is_client_error_and_tokens_are_not_public() {
     let (base, job) = fixture().await;
     let client = reqwest::Client::new();
     let s = session(&client, &base).await;
-    let url = format!("{base}/api/sessions/{}/comments", s.id);
+    let url = format!("{base}/api/sessions/{}/comments", participant_id(&s));
     assert_eq!(
         client
             .post(&url)
@@ -215,7 +228,7 @@ async fn malformed_input_is_client_error_and_tokens_are_not_public() {
         413
     );
     let status = client
-        .get(format!("{base}/api/sessions/{}/status", s.id))
+        .get(format!("{base}/api/sessions/{}/status", participant_id(&s)))
         .send()
         .await
         .unwrap()
@@ -236,7 +249,7 @@ async fn malformed_input_is_client_error_and_tokens_are_not_public() {
 }
 
 #[tokio::test]
-async fn custom_id_is_used_in_urls_and_keeps_token_authentication() {
+async fn custom_id_is_separate_from_participant_urls_and_keeps_token_authentication() {
     let (base, job) = fixture().await;
     let client = reqwest::Client::new();
     let response = client
@@ -248,10 +261,8 @@ async fn custom_id_is_used_in_urls_and_keeps_token_authentication() {
     assert_eq!(response.status(), 201);
     let session: SessionInfo = response.json().await.unwrap();
     assert_eq!(session.id, "Conference-2026_01");
-    assert_eq!(
-        session.participant_url,
-        format!("{base}/s/Conference-2026_01")
-    );
+    assert_ne!(participant_id(&session), session.id);
+    assert_eq!(participant_id(&session).len(), 32);
     assert!(!session.participant_url.contains(&session.token));
     let wrong = tokio_tungstenite::connect_async(ws_request(&base, &session, "wrong")).await;
     assert!(
@@ -263,7 +274,10 @@ async fn custom_id_is_used_in_urls_and_keeps_token_authentication() {
     ws.next().await.unwrap().unwrap();
     assert_eq!(
         client
-            .post(format!("{base}/api/sessions/{}/comments", session.id))
+            .post(format!(
+                "{base}/api/sessions/{}/comments",
+                participant_id(&session)
+            ))
             .json(&comment())
             .send()
             .await
@@ -285,7 +299,10 @@ async fn custom_id_is_used_in_urls_and_keeps_token_authentication() {
     }
     assert_eq!(
         client
-            .post(format!("{base}/api/sessions/{}/comments", session.id))
+            .post(format!(
+                "{base}/api/sessions/{}/comments",
+                participant_id(&session)
+            ))
             .json(&comment())
             .send()
             .await
@@ -324,17 +341,23 @@ async fn next_event(
 async fn shared_ids_broadcast_comments_and_controls_and_survive_one_disconnect() {
     let (base, job) = fixture().await;
     let client = reqwest::Client::new();
-    let request = || {
-        client
+    let request = |token: Option<&str>| {
+        let request = client
             .post(format!("{base}/api/sessions"))
-            .json(&serde_json::json!({"id":"same-id"}))
-            .send()
+            .json(&serde_json::json!({"id":"same-id"}));
+        if let Some(token) = token {
+            request.bearer_auth(token)
+        } else {
+            request
+        }
+        .send()
     };
-    let (a, b) = tokio::join!(request(), request());
-    let (a, b) = (a.unwrap(), b.unwrap());
+    let a = request(None).await.unwrap();
     assert_eq!(a.status(), 201);
-    assert_eq!(b.status(), 201);
     let a: SessionInfo = a.json().await.unwrap();
+    assert_eq!(request(None).await.unwrap().status(), 401);
+    let b = request(Some(&a.token)).await.unwrap();
+    assert_eq!(b.status(), 201);
     let b: SessionInfo = b.json().await.unwrap();
     assert_eq!(a.id, b.id);
     assert_ne!(a.token, b.token);
@@ -355,7 +378,10 @@ async fn shared_ids_broadcast_comments_and_controls_and_survive_one_disconnect()
     assert_eq!(next_event(&mut wa).await["accepting"], true);
     assert_eq!(next_event(&mut wb).await["accepting"], true);
     let response = client
-        .post(format!("{base}/api/sessions/{}/comments", a.id))
+        .post(format!(
+            "{base}/api/sessions/{}/comments",
+            participant_id(&a)
+        ))
         .json(&comment())
         .send()
         .await
@@ -366,7 +392,7 @@ async fn shared_ids_broadcast_comments_and_controls_and_survive_one_disconnect()
     assert_eq!(ea["type"], "comment");
     assert_eq!(ea, eb);
     // A new presenter joins the current accepting state without stopping the others.
-    let c: SessionInfo = request().await.unwrap().json().await.unwrap();
+    let c: SessionInfo = request(Some(&b.token)).await.unwrap().json().await.unwrap();
     let (mut wc, _) = tokio_tungstenite::connect_async(ws_request(&base, &c, &c.token))
         .await
         .unwrap();
@@ -374,7 +400,7 @@ async fn shared_ids_broadcast_comments_and_controls_and_survive_one_disconnect()
     wa.close(None).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     let status: serde_json::Value = client
-        .get(format!("{base}/api/sessions/{}/status", a.id))
+        .get(format!("{base}/api/sessions/{}/status", participant_id(&a)))
         .send()
         .await
         .unwrap()
@@ -384,7 +410,10 @@ async fn shared_ids_broadcast_comments_and_controls_and_survive_one_disconnect()
     assert_eq!(status["accepting"], true);
     assert_eq!(
         client
-            .post(format!("{base}/api/sessions/{}/comments", a.id))
+            .post(format!(
+                "{base}/api/sessions/{}/comments",
+                participant_id(&a)
+            ))
             .json(&comment())
             .send()
             .await
@@ -402,7 +431,10 @@ async fn shared_ids_broadcast_comments_and_controls_and_survive_one_disconnect()
     assert_eq!(next_event(&mut wc).await["accepting"], false);
     assert_eq!(
         client
-            .post(format!("{base}/api/sessions/{}/comments", a.id))
+            .post(format!(
+                "{base}/api/sessions/{}/comments",
+                participant_id(&a)
+            ))
             .json(&comment())
             .send()
             .await
@@ -415,6 +447,85 @@ async fn shared_ids_broadcast_comments_and_controls_and_survive_one_disconnect()
         .await
         .unwrap();
     assert_eq!(next_event(&mut wa).await["accepting"], false);
+    job.abort();
+}
+
+#[tokio::test]
+async fn public_ids_cannot_grant_management_access() {
+    let (base, job) = fixture().await;
+    let client = reqwest::Client::new();
+    let automatic = session(&client, &base).await;
+    let other = session(&client, &base).await;
+    let custom: SessionInfo = client
+        .post(format!("{base}/api/sessions"))
+        .json(&serde_json::json!({"id":"public-event"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for target in [&automatic, &custom] {
+        for token in [None, Some("wrong"), Some(other.token.as_str())] {
+            let request = client
+                .post(format!("{base}/api/sessions"))
+                .json(&serde_json::json!({"id":target.id}));
+            let response = if let Some(token) = token {
+                request.bearer_auth(token)
+            } else {
+                request
+            }
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(response.status(), 401);
+            let body = response.text().await.unwrap();
+            assert!(!body.contains(&target.token));
+        }
+        let joined: SessionInfo = client
+            .post(format!("{base}/api/sessions"))
+            .bearer_auth(&target.token)
+            .json(&serde_json::json!({"id":target.id}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_ne!(joined.token, target.token);
+        assert_eq!(joined.id, target.id);
+        let public = client
+            .get(format!(
+                "{base}/api/sessions/{}/status",
+                participant_id(&target)
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!public.contains(&target.token));
+        assert!(!public.contains(&joined.token));
+        assert!(!joined.participant_url.contains(&joined.token));
+    }
+    let response = client
+        .post(format!("{base}/api/sessions"))
+        .bearer_auth(&automatic.token)
+        .json(&serde_json::json!({"id":"missing"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    assert_eq!(
+        client
+            .get(format!("{base}/api/sessions/missing/status"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
     job.abort();
 }
 
