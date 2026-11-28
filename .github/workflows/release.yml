@@ -1,0 +1,126 @@
+name: Release
+
+# バージョン更新・コミット・タグ作成・ビルド系ワークフローの起動を一括で行います。
+# GITHUB_TOKEN で push したタグは他のワークフローを起動しないため、
+# タグ作成後に署名済みmacOSビルドとサーバーイメージを workflow_dispatch で明示的に起動します。
+on:
+  workflow_dispatch:
+    inputs:
+      release_type:
+        description: "Release Type"
+        required: true
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+        default: patch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # master へのコミットとタグの push
+      actions: write # タグを指定したワークフローの起動
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Bump version
+        id: version
+        env:
+          RELEASE_TYPE: ${{ inputs.release_type }}
+        run: |
+          node --input-type=commonjs <<'NODE'
+          const { readFileSync, writeFileSync, appendFileSync } = require('node:fs');
+
+          const current = JSON.parse(readFileSync('package.json', 'utf8')).version;
+          if (!/^\d+\.\d+\.\d+$/.test(current)) {
+            throw new Error(`Unsupported current version: ${current}`);
+          }
+          const [major, minor, patch] = current.split('.').map(Number);
+          const next = {
+            major: `${major + 1}.0.0`,
+            minor: `${major}.${minor + 1}.0`,
+            patch: `${major}.${minor}.${patch + 1}`,
+          }[process.env.RELEASE_TYPE];
+          if (!next) throw new Error(`Unknown release type: ${process.env.RELEASE_TYPE}`);
+          console.log(`${current} -> ${next}`);
+
+          const replaceExpected = (path, pattern, replacement, expected = 1) => {
+            const content = readFileSync(path, 'utf8');
+            const matches = [...content.matchAll(pattern)];
+            if (matches.length !== expected) {
+              throw new Error(`${path}: expected ${expected} version target(s), found ${matches.length}`);
+            }
+            writeFileSync(path, content.replace(pattern, replacement));
+          };
+
+          // package.json / package-lock.json
+          replaceExpected('package.json', /^(  "version": ")[^"]+(",)$/gm, `$1${next}$2`);
+          replaceExpected('package-lock.json', /^(  "version": ")[^"]+(",)$/gm, `$1${next}$2`);
+          replaceExpected(
+            'package-lock.json',
+            /^(    "": \{\r?\n      "name": "nico-slide",\r?\n      "version": ")[^"]+(",)$/gm,
+            `$1${next}$2`,
+          );
+
+          // Tauri / Cargo
+          replaceExpected('src-tauri/tauri.conf.json', /^(  "version": ")[^"]+(",)$/gm, `$1${next}$2`);
+          replaceExpected('src-tauri/Cargo.toml', /^(version = ")[^"]+(")$/gm, `$1${next}$2`);
+          replaceExpected('server/Cargo.toml', /^(version = ")[^"]+(")$/gm, `$1${next}$2`);
+          for (const name of ['nico-server', 'nico-slide']) {
+            replaceExpected(
+              'Cargo.lock',
+              new RegExp(`^(name = "${name}"\\r?\\nversion = ")[^"]+(")$`, 'gm'),
+              `$1${next}$2`,
+            );
+          }
+
+          appendFileSync(process.env.GITHUB_OUTPUT, `new_version=${next}\n`);
+          NODE
+
+      - name: Check that the tag does not exist
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.new_version }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/v${NEW_VERSION}" >/dev/null; then
+            echo "Tag v${NEW_VERSION} already exists" >&2
+            exit 1
+          fi
+
+      - name: Commit, tag and push
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.new_version }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml server/Cargo.toml Cargo.lock
+          git commit -m "chore: bump version to v${NEW_VERSION}"
+          git tag "v${NEW_VERSION}"
+          git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push origin HEAD:master "refs/tags/v${NEW_VERSION}"
+
+      - name: Dispatch tag builds
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.new_version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run macos-signed.yml --ref "v${NEW_VERSION}"
+          gh workflow run container.yml --ref "v${NEW_VERSION}"
