@@ -441,3 +441,48 @@ test("clearing a Retina canvas does not accumulate drawing scale", async ({
   });
   expect(result.after).toEqual(result.initial);
 });
+
+test("renderer supports non-16:9 canvases and in-place resize", async ({
+  page,
+}) => {
+  await page.goto("/?overlay");
+  await page.evaluate(async () => {
+    const { LiveRenderer } = await import("/src/renderer.ts");
+    const canvas = document.querySelector("canvas")!;
+    canvas.width = 2560;
+    canvas.height = 1080; // 21:9, wider than the 1920x1080 stage
+    const renderer = new LiveRenderer(canvas, 1);
+    (window as any).wideRenderer = renderer;
+    renderer.add({
+      id: "wide",
+      text: "ultrawide",
+      color: "white",
+      size: "big",
+      position: "top",
+    });
+  });
+  const drawn = () =>
+    page.locator("canvas").evaluate((c) => {
+      const canvas = c as HTMLCanvasElement;
+      const data = canvas
+        .getContext("2d")!
+        .getImageData(0, 0, canvas.width, canvas.height).data;
+      return data.some((v, i) => i % 4 === 3 && v > 0);
+    });
+  // Comments appear after the 1.8s lead-in; fixed ones stay for a few seconds.
+  await expect.poll(drawn, { timeout: 5000 }).toBe(true);
+  // Identical-size resize (e.g. a DPI change) must not clear the canvas.
+  await page.evaluate(() => (window as any).wideRenderer.resize(2560, 1080));
+  expect(await drawn()).toBe(true);
+  // Portrait resize keeps the comment and redraws it.
+  await page.evaluate(() => (window as any).wideRenderer.resize(1080, 1920));
+  expect(
+    await page
+      .locator("canvas")
+      .evaluate((c) => [
+        (c as HTMLCanvasElement).width,
+        (c as HTMLCanvasElement).height,
+      ]),
+  ).toEqual([1080, 1920]);
+  await expect.poll(drawn, { timeout: 3000 }).toBe(true);
+});

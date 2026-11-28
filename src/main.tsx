@@ -82,14 +82,18 @@ function Overlay() {
     if (!canvas.current) return;
     if (!isTauri()) return;
     const surface = canvas.current;
-    let renderer: LiveRenderer;
+    const size = () => ({
+      width: Math.max(1, Math.round(innerWidth * devicePixelRatio)),
+      height: Math.max(1, Math.round(innerHeight * devicePixelRatio)),
+    });
+    const initial = size();
+    surface.width = initial.width;
+    surface.height = initial.height;
+    const renderer = new LiveRenderer(surface, s.scale);
     const resize = () => {
-      renderer?.destroy();
-      surface.width = Math.max(1, Math.round(innerWidth * devicePixelRatio));
-      surface.height = Math.max(1, Math.round(innerHeight * devicePixelRatio));
-      renderer = new LiveRenderer(surface, s.scale);
+      const { width, height } = size();
+      renderer.resize(width, height);
     };
-    resize();
     window.addEventListener("resize", resize);
     const events = [
       listen<Comment>("comment", (e) => {
