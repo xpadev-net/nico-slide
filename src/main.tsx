@@ -91,6 +91,20 @@ function Overlay() {
     };
     resize();
     window.addEventListener("resize", resize);
+    // Moving the overlay between monitors with the same CSS size but a different
+    // scale factor (e.g. 1920x1080@1.0 -> 3840x2160@2.0) fires no "resize"
+    // event, so the backing store would stay at the old density.
+    let dprQuery: MediaQueryList | undefined;
+    const watchDpr = () => {
+      dprQuery?.removeEventListener("change", onDprChange);
+      dprQuery = matchMedia(`(resolution: ${devicePixelRatio}dppx)`);
+      dprQuery.addEventListener("change", onDprChange);
+    };
+    const onDprChange = () => {
+      resize();
+      watchDpr();
+    };
+    watchDpr();
     const events = [
       listen<Comment>("comment", (e) => {
         if (
@@ -103,6 +117,7 @@ function Overlay() {
     ];
     return () => {
       window.removeEventListener("resize", resize);
+      dprQuery?.removeEventListener("change", onDprChange);
       void Promise.all(events).then((fns) => fns.forEach((fn) => fn()));
       renderer.destroy();
     };
