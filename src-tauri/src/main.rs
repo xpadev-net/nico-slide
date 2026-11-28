@@ -1027,6 +1027,16 @@ fn configure_macos(w: &tauri::WebviewWindow) -> Result<(), Box<dyn std::error::E
     }
     Ok(())
 }
+fn show_main(app: &tauri::AppHandle) {
+    if app.state::<Runtime>().settings.lock().unwrap().display_mode == "join" {
+        let _ = visibility(app, false);
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
 fn main() {
     tauri::Builder::default()
         .plugin(
@@ -1122,16 +1132,7 @@ fn main() {
                 .tooltip("コメント表示")
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if app.state::<Runtime>().settings.lock().unwrap().display_mode == "join" {
-                            let _ = visibility(app, false);
-                        }
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.unminimize();
-                            let _ = w.set_focus();
-                        }
-                    }
+                    "show" => show_main(app),
                     "toggle" => {
                         let visible = app.state::<Runtime>().visible.load(Ordering::SeqCst);
                         if let Err(e) = visibility(app, !visible) {
@@ -1167,6 +1168,18 @@ fn main() {
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("Failed to run Nico Slide");
+        .build(tauri::generate_context!())
+        .expect("Failed to build Nico Slide")
+        .run(|app, event| {
+            // Closing the main window only hides it. On macOS, clicking the Dock icon
+            // sends Reopen, which must bring the window back.
+            #[cfg(target_os = "macos")]
+            {
+                if let tauri::RunEvent::Reopen { .. } = event {
+                    show_main(app);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, event);
+        });
 }
